@@ -1,86 +1,99 @@
 // index.go 面板静态资源与安全响应头。
 //
-// 资源经 go:embed 打进二进制（随服务部署，无外部构建步骤）：
-//   - index.html  页面骨架
-//   - app.js      全部前端逻辑（独立文件而非内联，为了启用无需 unsafe-inline 的严格 CSP）
-//   - mobile.css  手机端（≤760px）适配样式（本仓库自有，上游不维护 → 同步上游不冲突）
-//   - mobile.js   手机端联动逻辑（抽屉开合、宽表卡片化字段名），须在 app.js 之后加载
+// 前端由 Vite 构建（internal/panel/web），产物经 go:embed 打进二进制：
+//   - web/dist/index.html  入口页面
+//   - web/dist/assets/*    带内容哈希的 JS / CSS / 字体
 //
-// 安全头对"面板页面与全部 /panel/api/* 响应"统一生效：CSP 限制脚本只能来自本服务，
-// 禁止被 iframe 嵌套（防点击劫持），禁 MIME 嗅探，并声明不泄露 Referer 出去。
+// 构建流程：npm --prefix internal/panel/web ci && npm --prefix internal/panel/web run build
+// 之后 go build 才能嵌入产物（CI / Dockerfile 中均已加入该步骤）。
+// 发布版仍为单文件二进制，运行时不依赖 Node.js。
 package panel
 
 import (
-	_ "embed"
+	"embed"
+	"io/fs"
 	"net/http"
+	"path"
+	"strings"
 )
 
-//go:embed index.html
-var indexHTML []byte
+//go:embed web/dist
+var webFS embed.FS
 
-//go:embed app.js
-var appJS []byte
+func webAssets() (fs.FS, error) { return fs.Sub(webFS, "web/dist") }
 
-//go:embed mobile.css
-var mobileCSS []byte
-
-//go:embed mobile.js
-var mobileJS []byte
-
-// csp 内容安全策略（严格版，无需 unsafe-inline）：
+// csp 内容安全策略（严格版，无需 unsafe-inline 脚本）：
 //   - default-src 'none'        默认全禁，逐个开口
-//   - script-src 'self'         只跑同源脚本（app.js / mobile.js）；页面无内联事件处理器/内联脚本
+//   - script-src 'self'         只跑同源构建产物（Vite 的 module script）
 //   - style-src 'self' 'unsafe-inline'
-//     style 的内联是设计取舍：页面有少量 style="..." 属性（进度条宽度、表格列宽），
-//     允许内联样式不会导致脚本执行；仍禁止外部样式域与 @import 外链。
+//     Tailwind 产物来自同源；内联样式仅用于进度条宽度等展示数据。
 //   - connect-src 'self'        前端 fetch 只能打本服务
-//   - img-src 'self' data:      图标/内联图
+//   - font-src 'self' data:     本地字体（Geist / Geist Mono）
+//   - img-src 'self' data:      图标与内联图
 //   - form-action 'none'        页面无表单提交目标（配置页是 JS 提交）
 //   - frame-ancestors 'none'    禁止被任何站点 iframe 嵌套（点击劫持）
 //   - base-uri 'none'          禁止注入 <base> 改写相对路径
 const csp = "default-src 'none'; script-src 'self'; style-src 'self' 'unsafe-inline'; " +
-	"connect-src 'self'; img-src 'self' data:; form-action 'none'; " +
+	"connect-src 'self'; font-src 'self' data:; img-src 'self' data:; form-action 'none'; " +
 	"frame-ancestors 'none'; base-uri 'none'"
 
-// setSecurityHeaders 写入面板统一安全响应头（页面与 API 都要，API 也含 JSON 数据）。
+// setSecurityHeaders 写入面板统一安全响应头（页面、静态资源与 API 都带）。
 func setSecurityHeaders(w http.ResponseWriter) {
 	w.Header().Set("Content-Security-Policy", csp)
-	w.Header().Set("X-Content-Type-Options", "nosniff") // 禁 MIME 嗅探
-	w.Header().Set("X-Frame-Options", "DENY")           // 老浏览器兜底（CSP frame-ancestors 的等价项）
-	w.Header().Set("Referrer-Policy", "no-referrer")    // 不外泄面板地址给外部站点
+	w.Header().Set("X-Content-Type-Options", "nosniff")
+	w.Header().Set("X-Frame-Options", "DENY")
+	w.Header().Set("Referrer-Policy", "no-referrer")
 	w.Header().Set("Cross-Origin-Opener-Policy", "same-origin")
 	w.Header().Set("Cross-Origin-Resource-Policy", "same-origin")
 }
 
-// index 输出面板页面（静态无秘密；数据接口 /panel/api/* 才走鉴权）。
 func (p *Panel) index(w http.ResponseWriter, r *http.Request) {
 	setSecurityHeaders(w)
+	assets, err := webAssets()
+	if err != nil {
+		http.Error(w, "panel assets not built", http.StatusInternalServerError)
+		return
+	}
+	raw, err := fs.ReadFile(assets, "index.html")
+	if err != nil {
+		http.Error(w, "panel assets not built", http.StatusInternalServerError)
+		return
+	}
 	w.Header().Set("Content-Type", "text/html; charset=utf-8")
-	w.WriteHeader(http.StatusOK)
-	_, _ = w.Write(indexHTML)
+	_, _ = w.Write(raw)
 }
 
-// appScript 输出前端逻辑（同源脚本，供 CSP script-src 'self' 加载）。
-func (p *Panel) appScript(w http.ResponseWriter, r *http.Request) {
+// asset 输出带内容哈希的静态资源。文件名含哈希时可长缓存；
+// 所有路径先经 path.Clean 并强制相对，避免 ../ 穿越。
+func (p *Panel) asset(w http.ResponseWriter, r *http.Request) {
 	setSecurityHeaders(w)
-	w.Header().Set("Content-Type", "text/javascript; charset=utf-8")
-	w.WriteHeader(http.StatusOK)
-	_, _ = w.Write(appJS)
-}
-
-// mobileStyle 输出手机端适配样式（同源样式表，CSP style-src 'self' 加载）。
-// 单独成文而非写进 index.html：上游频繁改 index.html，独立文件可避免同步上游时反复冲突。
-func (p *Panel) mobileStyle(w http.ResponseWriter, r *http.Request) {
-	setSecurityHeaders(w)
-	w.Header().Set("Content-Type", "text/css; charset=utf-8")
-	w.WriteHeader(http.StatusOK)
-	_, _ = w.Write(mobileCSS)
-}
-
-// mobileScript 输出手机端联动逻辑（同源脚本，须在 app.js 之后加载）。
-func (p *Panel) mobileScript(w http.ResponseWriter, r *http.Request) {
-	setSecurityHeaders(w)
-	w.Header().Set("Content-Type", "text/javascript; charset=utf-8")
-	w.WriteHeader(http.StatusOK)
-	_, _ = w.Write(mobileJS)
+	name := "assets/" + strings.TrimPrefix(path.Clean("/"+r.PathValue("path")), "/")
+	if name == "assets/" || strings.HasPrefix(name, "assets/../") || strings.Contains(name, "..") {
+		http.NotFound(w, r)
+		return
+	}
+	assets, err := webAssets()
+	if err != nil {
+		http.NotFound(w, r)
+		return
+	}
+	data, err := fs.ReadFile(assets, name)
+	if err != nil {
+		http.NotFound(w, r)
+		return
+	}
+	if strings.HasPrefix(name, "assets/") {
+		w.Header().Set("Cache-Control", "public, max-age=31536000, immutable")
+	}
+	switch path.Ext(name) {
+	case ".js":
+		w.Header().Set("Content-Type", "text/javascript; charset=utf-8")
+	case ".css":
+		w.Header().Set("Content-Type", "text/css; charset=utf-8")
+	case ".svg":
+		w.Header().Set("Content-Type", "image/svg+xml")
+	case ".woff2":
+		w.Header().Set("Content-Type", "font/woff2")
+	}
+	_, _ = w.Write(data)
 }

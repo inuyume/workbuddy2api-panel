@@ -27,18 +27,41 @@ permissions:
   contents: read
 
 jobs:
+  web:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: internal/panel/web/package-lock.json
+      - run: npm ci --prefix internal/panel/web --no-audit --no-fund
+      - run: npm test --prefix internal/panel/web
+      - run: npm run build --prefix internal/panel/web
+      - uses: actions/upload-artifact@v4
+        with:
+          name: panel-dist
+          path: internal/panel/web/dist/
+          retention-days: 1
+
   test:
+    needs: web
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-go@v5
         with:
           go-version-file: go.mod
-      # ubuntu runner 自带 node → panel 包的 JS 运行时冒烟测试（TestAppJSTopLevelSmoke）会真实执行
+      - uses: actions/download-artifact@v4
+        with:
+          name: panel-dist
+          path: internal/panel/web/dist/
+      # 安全头 / 静态资源集成测试依赖已构建的面板产物
       - run: go test ./...
 
   build:
-    needs: test
+    needs: [test, web]
     runs-on: ubuntu-latest
     strategy:
       fail-fast: false
@@ -54,6 +77,10 @@ jobs:
       - uses: actions/setup-go@v5
         with:
           go-version-file: go.mod
+      - uses: actions/download-artifact@v4
+        with:
+          name: panel-dist
+          path: internal/panel/web/dist/
 
       - name: 取源码版本号
         id: ver

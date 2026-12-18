@@ -17,6 +17,10 @@ data/
 config.json
 
 # Build artifacts
+node_modules/
+internal/panel/web/dist/
+internal/panel/web/playwright-report/
+internal/panel/web/test-results/
 *.tmp
 __pycache__/
 

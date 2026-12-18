@@ -1,4 +1,8 @@
 auths/
+internal/panel/web/node_modules/
+internal/panel/web/dist/
+internal/panel/web/test-results/
+internal/panel/web/playwright-report/
 data/
 *.tmp
 .git/

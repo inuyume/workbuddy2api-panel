@@ -305,14 +305,27 @@ exe 为**单文件自包含**（前端资源已 embed 进二进制），拷到�
 
 ### 方式三：源码运行（开发调试）
 
+面板前端由 React + Vite 构建后嵌入 Go 二进制。仓库不含构建产物，需 Node.js ≥ 20：
+
 ```bash
+# 构建面板前端（首次 / 前端源码改动后执行）
+npm ci --prefix internal/panel/web
+npm run build --prefix internal/panel/web
+
+# 前端开发服务器（可选，改动即时热更新，/panel/api/* 代理到 Go 后端）
+npm run dev --prefix internal/panel/web        # Vite :5173，需先启动 Go 后端
+# 或用仓库根目录一键构建脚本（前端 + 后端）
+./build.sh
+
 go build ./...
 go vet ./...
 go test ./...                      # 完整测试套件
 go run ./cmd/server -config config.json
 ```
 
-构建全部二进制：
+前端单测：`npm test --prefix internal/panel/web`。发布版仍为单文件二进制，运行时无需 Node.js。
+
+构建全部二进制（须先构建前端）：
 
 ```bash
 CGO_ENABLED=0 go build -trimpath -ldflags="-s -w" -o wb2api ./cmd/server

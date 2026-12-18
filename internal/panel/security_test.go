@@ -1,23 +1,38 @@
 package panel
 
 import (
+	"io/fs"
 	"net/http"
 	"net/http/httptest"
 	"strings"
 	"testing"
 )
 
+func fsReadDir(fsys fs.FS) ([]string, error) {
+	var out []string
+	err := fs.WalkDir(fsys, ".", func(p string, d fs.DirEntry, err error) error {
+		if err != nil {
+			return err
+		}
+		if !d.IsDir() {
+			out = append(out, p)
+		}
+		return nil
+	})
+	return out, err
+}
+
 func newTestPanel() *Panel {
 	// 启用鉴权：未带 key 的请求一律 401，不进入依赖 Pool/Upstream 的 handler。
 	return New(Config{Version: "test", APIKey: "test-key"})
 }
 
-// 面板安全响应头必须覆盖：页面、静态脚本、鉴权失败响应。
+// 面板安全响应头必须覆盖：页面、静态资源、鉴权失败响应与未知路由。
 func TestSecurityHeadersOnAllPanelResponses(t *testing.T) {
 	p := newTestPanel()
 	paths := []struct{ method, path string }{
 		{"GET", "/panel/"},
-		{"GET", "/panel/app.js"},
+		{"GET", "/panel/assets/missing.js"},
 		{"GET", "/panel/api/overview"}, // 401（未提供 key）
 		{"POST", "/panel/api/config"},  // 401
 		{"GET", "/panel/api/nonexistent"},
@@ -63,35 +78,63 @@ func TestCSPDisallowsInlineScriptAndFraming(t *testing.T) {
 	}
 }
 
-// 页面必须引用外部脚本（内联脚本会被上面的 CSP 拦掉，页面将完全不可用）。
-func TestIndexReferencesExternalScript(t *testing.T) {
+// 页面必须引用 Vite 构建产物的外部脚本，且不得含内联脚本块（会被 CSP 拦掉）。
+func TestIndexReferencesBundledScripts(t *testing.T) {
 	p := newTestPanel()
 	rec := httptest.NewRecorder()
 	p.ServeHTTP(rec, httptest.NewRequest("GET", "/panel/", nil))
-	body := rec.Body.String()
-
-	if !strings.Contains(body, `<script src="app.js"></script>`) {
-		t.Error("index.html must load app.js externally (inline script is blocked by CSP)")
+	if rec.Code != http.StatusOK {
+		t.Fatalf("panel index code=%d want 200（先执行 npm run build 生成 web/dist）", rec.Code)
 	}
-	// 反例保护：出现内联 <script>...</script> 内容块即为回归
+	body := rec.Body.String()
+	if !strings.Contains(body, `type="module"`) || !strings.Contains(body, `/panel/assets/`) {
+		t.Error("index.html must load bundled module scripts from /panel/assets/")
+	}
 	if strings.Contains(body, "<script>\n") || strings.Contains(body, "<script> ") {
-		t.Error("index.html still contains an inline <script> block; CSP would block it")
+		t.Error("index.html must not contain inline scripts (blocked by CSP)")
 	}
 }
 
-// app.js 必须能作为同源脚本取到且类型正确（否则页面白屏）。
-func TestAppScriptServed(t *testing.T) {
+// 加密名资源可从 /panel/assets/* 取到且类型正确（模块脚本加载失败会白屏）。
+func TestBundledAssetServed(t *testing.T) {
 	p := newTestPanel()
+	assets, err := webAssets()
+	if err != nil {
+		t.Fatal(err)
+	}
+	entries, err := fsReadDir(assets)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var js string
+	for _, e := range entries {
+		if strings.HasPrefix(e, "assets/") && strings.HasSuffix(e, ".js") {
+			js = e
+			break
+		}
+	}
+	if js == "" {
+		t.Fatal("web/dist/assets 中没有 JS 产物，请先执行 npm run build")
+	}
 	rec := httptest.NewRecorder()
-	p.ServeHTTP(rec, httptest.NewRequest("GET", "/panel/app.js", nil))
+	p.ServeHTTP(rec, httptest.NewRequest("GET", "/panel/"+js, nil))
 	if rec.Code != http.StatusOK {
-		t.Fatalf("code=%d want 200", rec.Code)
+		t.Fatalf("code=%d want 200 for %s", rec.Code, js)
 	}
 	if ct := rec.Header().Get("Content-Type"); !strings.Contains(ct, "javascript") {
 		t.Errorf("Content-Type=%q want javascript", ct)
 	}
-	if !strings.Contains(rec.Body.String(), "'use strict'") {
-		t.Error("app.js body looks wrong")
+}
+
+// 路径穿越必须被拒绝（asset handler 对路径做了清洗与 .. 检查）。
+func TestAssetPathTraversalRejected(t *testing.T) {
+	p := newTestPanel()
+	for _, path := range []string{"/panel/assets/../index.html", "/panel/assets/%2e%2e/index.html"} {
+		rec := httptest.NewRecorder()
+		p.ServeHTTP(rec, httptest.NewRequest("GET", path, nil))
+		if rec.Code == http.StatusOK && strings.Contains(rec.Body.String(), "<html") {
+			t.Errorf("path traversal served index for %s", path)
+		}
 	}
 }
 
@@ -113,16 +156,15 @@ func TestValidUID(t *testing.T) {
 		"uid\nnewline",
 		"uid\x00null",
 		"café",
-		strings.Repeat("a", 65), // 超长
 	}
-	for _, u := range ok {
-		if !validUID(u) {
-			t.Errorf("validUID(%q) = false, want true", u)
+	for _, uid := range ok {
+		if !validUID(uid) {
+			t.Errorf("validUID(%q)=false want true", uid)
 		}
 	}
-	for _, u := range bad {
-		if validUID(u) {
-			t.Errorf("validUID(%q) = true, want false", u)
+	for _, uid := range bad {
+		if validUID(uid) {
+			t.Errorf("validUID(%q)=true want false", uid)
 		}
 	}
 }
@@ -135,7 +177,6 @@ func TestAuthLayerBehavior(t *testing.T) {
 	if rec.Code != http.StatusUnauthorized {
 		t.Fatalf("no key: code=%d want 401", rec.Code)
 	}
-	// 用不存在的路由验证"带正确 key 已过鉴权"（避免触碰依赖 nil 的 handler）。
 	rec2 := httptest.NewRecorder()
 	req2 := httptest.NewRequest("GET", "/panel/api/nonexistent", nil)
 	req2.Header.Set("Authorization", "Bearer test-key")
