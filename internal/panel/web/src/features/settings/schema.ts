@@ -4,7 +4,7 @@ export type Values=Record<string,string|boolean>
 export interface Spec {
   path:string
   label:string
-  kind?:'switch'|'duration'|'hours'|'list'|'integer'|'decimal'|'secret'|'choice'
+  kind?:'switch'|'duration'|'hours'|'list'|'integer'|'decimal'|'secret'|'choice'|'textarea'
   min?:number
   hint?:string
   restart?:boolean
@@ -62,8 +62,9 @@ export const groups:{title:string;fields:Spec[]}[]=[
     {path:'upstream.header_timeout_seconds',label:'首字节超时（秒）',kind:'integer',restart:true},
     {path:'upstream.idle_timeout_seconds',label:'流空闲超时（秒）',kind:'integer',restart:true},
     {path:'upstream.user_agent',label:'出站 User-Agent',restart:true,hint:'留空使用内置默认值'},
-    {path:'prompt.mode',label:'系统提示词模式',kind:'choice',restart:true,options:{custom:'替换',append:'追加',passthrough:'透传'}},
-    {path:'prompt.file',label:'提示词文件路径',restart:true,hint:'留空使用内置提示词'},
+    {path:'prompt.mode',label:'系统提示词模式',kind:'choice',options:{custom:'替换',append:'追加',passthrough:'透传'},hint:'保存后立即生效：passthrough 透传原始 system；append 追加网关提示词；custom 用下方正文替换'},
+    {path:'prompt.file',label:'提示词文件路径',hint:'留空使用内置默认提示词；仅在下方「提示词正文」留空时读取'},
+    {path:'prompt.text',label:'提示词正文（内联优先）',kind:'textarea',hint:'非空时直接作为网关提示词正文并热生效；留空恢复为读取提示词文件 / 内置默认。'},
     {path:'features.sanitize_blacklist_fingerprints',label:'出站请求指纹脱敏',kind:'switch'},
   ]},
 ]
@@ -102,11 +103,11 @@ export function changes(values:Values,initial:Values) {
     let value:unknown=raw
     if(typeof raw==='string'){
       const s=raw.trim()
-      if(!s && field.kind!=='list' && !['upstream.user_agent','prompt.file'].includes(field.path)) continue
+      if(!s && field.kind!=='list' && field.kind!=='textarea' && !['upstream.user_agent','prompt.file'].includes(field.path)) continue
       if(field.kind==='list') value=split(s)
       else if(field.kind==='hours') value=split(s).map(Number)
       else if(field.kind==='integer'||field.kind==='decimal') value=Number(s)
-      else value=s
+      else value=field.kind==='textarea'?raw:s
     }
     const path=field.path.split('.')
     const leaf=path.pop()!

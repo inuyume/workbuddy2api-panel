@@ -63,16 +63,74 @@ func TestDegradeGateTriggerNoRenewal(t *testing.T) {
 	first := func() time.Time {
 		g.mu.Lock()
 		defer g.mu.Unlock()
-		return g.until
+		return g.buckets[""]
 	}()
 	// 再次 Trigger：仍在降级期内，until 不应改变。
 	g.Trigger()
 	second := func() time.Time {
 		g.mu.Lock()
 		defer g.mu.Unlock()
-		return g.until
+		return g.buckets[""]
 	}()
 	if !first.Equal(second) {
 		t.Errorf("Trigger during active should not renew: first=%v second=%v", first, second)
+	}
+}
+
+// TestDegradeGateBucketIsolation 分桶隔离：A 模板触发降级不影响 B 模板继续透传。
+func TestDegradeGateBucketIsolation(t *testing.T) {
+	var g degradeGate
+	bodyA := []byte(`{"messages":[{"role":"system","content":"模板 A"},{"role":"user","content":"hi"}]}`)
+	bodyB := []byte(`{"messages":[{"role":"system","content":"模板 B"},{"role":"user","content":"hi"}]}`)
+	fpA, fpB := systemFingerprint(bodyA), systemFingerprint(bodyB)
+	if fpA == "" || fpB == "" || fpA == fpB {
+		t.Fatalf("fingerprints should be non-empty and distinct: %q %q", fpA, fpB)
+	}
+	if g.ActiveFor(fpA) || g.ActiveFor(fpB) {
+		t.Fatal("fresh gate should have no active buckets")
+	}
+	g.TriggerFor(fpA)
+	if !g.ActiveFor(fpA) {
+		t.Error("fpA should be degraded after TriggerFor(fpA)")
+	}
+	if g.ActiveFor(fpB) {
+		t.Error("fpB must NOT be degraded by fpA trigger (cross-client contamination)")
+	}
+	if !g.Active() {
+		t.Error("Active() (any bucket active) should be true")
+	}
+	// 再次触发 fpB 不续期 fpA 的到期时间（各自独立计到期）。
+	g.mu.Lock()
+	untilA := g.buckets[fpA]
+	g.mu.Unlock()
+	g.TriggerFor(fpA)
+	g.mu.Lock()
+	afterA := g.buckets[fpA]
+	g.mu.Unlock()
+	if !untilA.Equal(afterA) {
+		t.Errorf("fpA until changed on re-trigger: %v -> %v", untilA, afterA)
+	}
+	// 过期桶惰性回收。
+	g.mu.Lock()
+	g.buckets[fpA] = time.Now().Add(-time.Minute)
+	g.mu.Unlock()
+	if g.ActiveFor(fpA) {
+		t.Error("expired bucket should report inactive")
+	}
+}
+
+func TestSystemFingerprint(t *testing.T) {
+	if got := systemFingerprint(nil); got != "" {
+		t.Errorf("nil body fingerprint = %q, want empty", got)
+	}
+	if got := systemFingerprint([]byte(`{"messages":[{"role":"user","content":"hi"}]}`)); got != "" {
+		t.Errorf("no system fingerprint = %q, want empty", got)
+	}
+	// system 内容不同（哪怕前缀相同）必须不同桶；developer 角色同样纳入。
+	a := systemFingerprint([]byte(`{"messages":[{"role":"system","content":"abc"},{"role":"user","content":"1"}]}`))
+	b := systemFingerprint([]byte(`{"messages":[{"role":"system","content":"abc "},{"role":"user","content":"1"}]}`))
+	c := systemFingerprint([]byte(`{"messages":[{"role":"developer","content":"abc"}]}`))
+	if a == "" || a == b || a == c {
+		t.Errorf("unexpected fingerprint collision: %q %q %q", a, b, c)
 	}
 }

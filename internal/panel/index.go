@@ -59,6 +59,10 @@ func (p *Panel) index(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "panel assets not built", http.StatusInternalServerError)
 		return
 	}
+	// index.html 不内嵌内容哈希（文件名恒定 index.html），必须每次回源校验，
+	// 否则升级二进制/重新构建后浏览器仍用缓存的旧 HTML 去加载已不存在的旧 hash JS，
+	// 表现为「更新后白屏/看不出界面变化」。带哈希的 /panel/assets/* 仍走 immutable 长缓存。
+	w.Header().Set("Cache-Control", "no-cache")
 	w.Header().Set("Content-Type", "text/html; charset=utf-8")
 	_, _ = w.Write(raw)
 }

@@ -82,15 +82,55 @@ type Config struct {
 
 // loadLive 返回当前运行期快照；Live 为 nil 时用静态字段合成。
 func (h *Handler) loadLive() livecfg.Snapshot {
-	if h.cfg.Live != nil {
-		return h.cfg.Live.Load()
-	}
-	return livecfg.Snapshot{
+	base := livecfg.Snapshot{
 		APIKey:           h.cfg.APIKey,
 		SoftCooldown:     h.cfg.SoftCooldown,
 		RecordClientInfo: h.cfg.RecordClientInfo,
 		HiddenModels:     livecfg.NormalizeHiddenModels(h.cfg.ModelsHidden),
 	}
+	if h.cfg.Live != nil {
+		snap := h.cfg.Live.Load()
+		// 部分字段在调用方手工构造 livecfg.Snapshot（测试/裸用）时可能留空，
+		// 留空语义为「未在快照中覆盖」，回退静态装配字段。
+		if snap.PromptMode == "" {
+			snap.PromptMode = h.cfg.PromptMode
+			if snap.PromptMode == "" {
+				snap.PromptMode = "custom"
+			}
+			snap.PromptText = h.cfg.PromptText
+		}
+		if snap.GlobalEnabled == nil {
+			v := h.cfg.GlobalEnabled
+			snap.GlobalEnabled = &v
+		}
+		return snap
+	}
+	v := h.cfg.GlobalEnabled
+	base.GlobalEnabled = &v
+	base.PromptMode = h.cfg.PromptMode
+	base.PromptText = h.cfg.PromptText
+	return base
+}
+
+func (h *Handler) promptSettings() (mode, text string) {
+	snap := h.loadLive()
+	mode = snap.PromptMode
+	if mode == "" {
+		mode = h.cfg.PromptMode
+	}
+	if mode == "" {
+		mode = "custom"
+	}
+	text = snap.PromptText
+	return mode, text
+}
+
+func (h *Handler) globalEnabled() bool {
+	snap := h.loadLive()
+	if snap.GlobalEnabled != nil {
+		return *snap.GlobalEnabled
+	}
+	return h.cfg.GlobalEnabled
 }
 
 // softCooldown 返回当前生效的软冷却基数（热改优先，<=0 回退默认）。
@@ -425,7 +465,7 @@ func (h *Handler) modelList() []map[string]any {
 	}
 	// global 模型名单：仅 GlobalEnabled=true 时列出（逃生门）。
 	// 名单 = 纯动态探测结果（fetchGlobalModels，失败/无号 → 空）。
-	if h.cfg.GlobalEnabled {
+	if h.globalEnabled() {
 		// global 域 effort 能力三级查找：探测下发桶（权威）→ 静态兜底表 → 省略。
 		// 先 fetchGlobalModels（内部探测并落 effort 桶），再按 id 取快照。
 		globalIDs, globalAccount := h.fetchGlobalModels()
@@ -751,11 +791,14 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 	// 降级裁决：append 在降级期退化为 replace（Rewrite(Degraded)）——append 带
 	// 指纹原文重试是确定性再撞墙，replace 是一次性最小抢救（issue #129 设计 §4）。
 	degradedApplied := false
-	if h.cfg.PromptMode == "custom" && h.cfg.PromptText != "" {
-		body = prompt.Rewrite(body, h.cfg.PromptText)
-	} else if h.cfg.PromptMode == "append" && h.cfg.PromptText != "" && !h.degrade.Active() {
-		body = prompt.Append(body, h.cfg.PromptText)
-	} else if (h.cfg.PromptMode == "passthrough" || h.cfg.PromptMode == "append") && h.degrade.Active() {
+	promptMode, promptText := h.promptSettings()
+	// sysFp 在改写前计算，作为本请求客户端原始 system 模板的指纹键（分桶降级）。
+	sysFp := systemFingerprint(body)
+	if promptMode == "custom" && promptText != "" {
+		body = prompt.Rewrite(body, promptText)
+	} else if promptMode == "append" && promptText != "" && !h.degrade.ActiveFor(sysFp) {
+		body = prompt.Append(body, promptText)
+	} else if (promptMode == "passthrough" || promptMode == "append") && h.degrade.ActiveFor(sysFp) {
 		body = prompt.Rewrite(body, prompt.Degraded)
 		degradedApplied = true
 	}
@@ -951,8 +994,8 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 			// 降级重试同样退化为 replace——原文在场只会确定性再撞 400）。
 			// 第二次仍被拦（用户内容本身触发审核）→ 回内容防火墙错误（见下分支）。
 			// 内容问题非账号问题：applyErrorPolicy 不罚账号（见 ErrContentBlocked 分支）。
-			if kind == upstream.ErrContentBlocked && (h.cfg.PromptMode == "passthrough" || h.cfg.PromptMode == "append") && !degradedApplied {
-				h.degrade.Trigger()
+			if kind == upstream.ErrContentBlocked && (promptMode == "passthrough" || promptMode == "append") && !degradedApplied {
+				h.degrade.TriggerFor(sysFp)
 				body = prompt.Rewrite(body, prompt.Degraded)
 				degradedApplied = true
 				delete(tried, acct.UID) // 单账号池也能拿到重试机会（降级重试占一次名额）

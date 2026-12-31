@@ -254,12 +254,16 @@ func main() {
 	// 管理面板日志镜像：标准 log（stderr）与 chat 表格日志（stdout）双路复制进
 	// 面板环形缓冲，供 /panel/api/logs 读取；控制台输出行为完全不变。
 	// live 承载可热改字段（api_key/soft_rate/脱敏开关），面板保存配置时在线替换。
+	globalEnabledInit := cfg.Global.Enabled
 	live := livecfg.New(livecfg.Snapshot{
 		APIKey:               cfg.APIKey,
 		SoftCooldown:         cfg.SoftRateDur,
 		SanitizeFingerprints: cfg.Features.SanitizeBlacklistFingerprints,
 		RecordClientInfo:     cfg.Logging.RequestClientInfo,
 		HiddenModels:         livecfg.NormalizeHiddenModels(cfg.Models.Hidden),
+		GlobalEnabled:        &globalEnabledInit,
+		PromptMode:           cfg.Prompt.Mode,
+		PromptText:           cfg.promptTextResolved,
 	})
 	// 用量记录器：与 state 文件同目录，随 state_file 配置一起搬移。
 	// datapath 由 state 文件路径推出，避免再加一个配置项。
@@ -317,6 +321,30 @@ func main() {
 		},
 		// 积分历史账本（只读展示；写入由上面的余额观察者完成）。
 		CreditHistory: creditHist,
+		PromptInfo: func() panel.PromptSnapshot {
+			snap := live.Load()
+			mode := snap.PromptMode
+			if mode == "" {
+				mode = cfg.Prompt.Mode
+			}
+			source := "builtin"
+			// 提示词正文来源标记（inline / file / builtin）：读磁盘配置里的声明而非
+			// 启动期旧变量，在线改过 prompt.text / prompt.file 后立即准确。
+			if disk, err := Load(*cfgPath); err == nil {
+				switch {
+				case disk.Prompt.Text != "":
+					source = "inline"
+				case disk.Prompt.File != "":
+					source = "file"
+				}
+			}
+			return panel.PromptSnapshot{
+				Mode:     mode,
+				Text:     snap.PromptText,
+				Source:   source,
+				Injected: (mode == "custom" || mode == "append") && snap.PromptText != "",
+			}
+		},
 	})
 	// 成长任务队列每日自动执行（与「执行全部待办」同管线）：Sequential 族零点解锁后
 	// 无需手动扫描；hook 返回即启动（异步执行），已在跑时内部跳过。
@@ -420,7 +448,7 @@ func warmModelRates(ctx context.Context, up *upstream.Client, p *pool.Pool) {
 		}
 	}
 	// global：独立目录端点（workbuddy.ai），倍率按 "global" 域键存储。
-	if up.GlobalEnabled && ctx.Err() == nil {
+	if up.GlobalEnabledValue() && ctx.Err() == nil {
 		if uids := p.AvailableUIDsForRealm("global"); len(uids) > 0 {
 			if a := p.AuthByUID(uids[0]); a != nil {
 				// FetchGlobalModelInfos 无错误返回（内部负缓存自行节流），
@@ -479,6 +507,13 @@ func saveConfig(raw []byte, path string, live *livecfg.Holder, p *pool.Pool, up 
 	if err != nil {
 		return nil, err
 	}
+	// 读取保存前生效配置用于差分对比（restartRequiredFields 只在装配期字段真的变了时提示重启）。
+	var oldCfg *Config
+	if oldRaw != nil {
+		if parsed, perr := ParseConfig(oldRaw); perr == nil {
+			oldCfg = parsed
+		}
+	}
 
 	// 3) 落盘（原子替换）。
 	out, err := json.MarshalIndent(merged, "", "  ")
@@ -519,13 +554,21 @@ func saveConfig(raw []byte, path string, live *livecfg.Holder, p *pool.Pool, up 
 	}
 
 	// 4) 热应用：能立即生效的字段全部应用，并列出仍需重启的字段。
+	globalEnabledNow := newCfg.Global.Enabled
 	live.Store(livecfg.Snapshot{
 		APIKey:               newCfg.APIKey,
 		SoftCooldown:         newCfg.SoftRateDur,
 		SanitizeFingerprints: newCfg.Features.SanitizeBlacklistFingerprints,
 		RecordClientInfo:     newCfg.Logging.RequestClientInfo,
 		HiddenModels:         livecfg.NormalizeHiddenModels(newCfg.Models.Hidden),
+		GlobalEnabled:        &globalEnabledNow,
+		PromptMode:           newCfg.Prompt.Mode,
+		PromptText:           newCfg.promptTextResolved,
 	})
+	// global.enabled 三道闸热同步：auth 层原子开关（Realm()/上游 globalOn 底层）、
+	// upstream 层开关、以及 handler 层 livecfg（上方已写入）。消除原先保存后三处仍读旧值的问题。
+	auth.SetGlobalEnabled(newCfg.Global.Enabled)
+	up.SetGlobalEnabled(newCfg.Global.Enabled)
 	up.SanitizeFingerprints.Store(newCfg.Features.SanitizeBlacklistFingerprints)
 	p.SetBreaker(newCfg.Pool.BreakerThreshold, newCfg.BreakerCooldownDur, newCfg.BreakerCooldownMaxD)
 	p.SetMaxInFlight(newCfg.Pool.MaxInFlight)
@@ -550,7 +593,7 @@ func saveConfig(raw []byte, path string, live *livecfg.Holder, p *pool.Pool, up 
 	sch.SetTaskSweepInterval(newCfg.TaskSweepInterval)
 	sch.SetIncludeDisabledInTasks(newCfg.Schedule.IncludeDisabledInTasks)
 
-	return restartRequiredFields(newCfg), nil
+	return restartRequiredFields(oldCfg, newCfg), nil
 }
 
 // applyCNChatBase 把 config cn.chat_base 装配进上游 client；空则保留内置默认，
@@ -561,33 +604,76 @@ func applyCNChatBase(up *upstream.Client, cfg *Config) {
 	}
 }
 
-// restartRequiredFields 返回本次改动中无法热生效、需要重启进程的字段名。
-// 恒返回完整清单中的"与当前进程装配期依赖相关"的项——面板据此提示用户。
-func restartRequiredFields(c *Config) []string {
+// restartRequiredFields 返回本次改动中确实被修改、且无法热生效需要重启进程的字段名。
+// 只有新旧配置对应字段值不同才列入——旧实现无条件返回全部装配期字段，导致用户改一个
+// api_key 也被提示 listen/upstream.timeout 等一堆项需要重启。
+// 注意：prompt.mode / prompt.file / prompt.text / global.enabled 已支持热生效；
+// session_sticky.enabled 在装配期决定是否创建粘性 Router，仍需重启。
+func restartRequiredFields(oldCfg, newCfg *Config) []string {
+	if newCfg == nil {
+		return nil
+	}
+	// oldCfg 为 nil（读旧文件失败）时无法差分，保守按「全部非空装配字段都可能变化」处理。
+	changed := func(same bool) bool { return oldCfg == nil || !same }
+	eqDur := func(a, b time.Duration) bool { return a == b }
+	eqStr := func(a, b string) bool { return a == b }
+	eqInt := func(a, b int) bool { return a == b }
+
 	var out []string
-	// 这些字段在进程内被监听地址/HTTP client/目录句柄等装配期对象捕获。
-	if c.Listen != "" {
+	if changed(oldCfg != nil && eqStr(oldCfg.Listen, newCfg.Listen)) {
 		out = append(out, "listen")
 	}
-	if c.AuthDir != "" {
+	if changed(oldCfg != nil && eqStr(oldCfg.AuthDir, newCfg.AuthDir)) {
 		out = append(out, "auth_dir")
 	}
-	if c.StateFile != "" {
+	if changed(oldCfg != nil && eqStr(oldCfg.StateFile, newCfg.StateFile)) {
 		out = append(out, "state_file")
 	}
-	out = append(out, "upstream.timeout_seconds", "upstream.header_timeout_seconds", "upstream.idle_timeout_seconds")
-	// upstream.user_agent 在装配期被写进出站 client（main.go 的 up.UserAgent = ...），
-	// 之后不再读取——不在 livecfg 热快照里，也无法热改。此前漏列，导致面板改完
-	// 显示"已保存"却不提示需要重启，用户以为没生效（issue #102 附带发现 2）。
-	out = append(out, "upstream.user_agent")
-	// cn.chat_base 同样只在装配期写进 up.ChatBaseCN（请求路径并发读取，不做热改）。
-	out = append(out, "cn.chat_base")
-	if c.Upstash.URL != "" || c.Upstash.Token != "" {
+	if changed(oldCfg != nil && eqInt(oldCfg.Upstream.TimeoutSeconds, newCfg.Upstream.TimeoutSeconds)) {
+		out = append(out, "upstream.timeout_seconds")
+	}
+	if changed(oldCfg != nil && eqInt(oldCfg.Upstream.HeaderTimeoutSeconds, newCfg.Upstream.HeaderTimeoutSeconds)) {
+		out = append(out, "upstream.header_timeout_seconds")
+	}
+	if changed(oldCfg != nil && eqInt(oldCfg.Upstream.IdleTimeoutSeconds, newCfg.Upstream.IdleTimeoutSeconds)) {
+		out = append(out, "upstream.idle_timeout_seconds")
+	}
+	// upstream.user_agent 在装配期写进 up.UserAgent（请求路径并发裸读），不做热改。
+	if changed(oldCfg != nil && eqStr(oldCfg.Upstream.UserAgent, newCfg.Upstream.UserAgent)) {
+		out = append(out, "upstream.user_agent")
+	}
+	// cn.chat_base 只在装配期写进 up.ChatBaseCN（请求路径并发裸读），不做热改。
+	if changed(oldCfg != nil && eqStr(oldCfg.CN.ChatBase, newCfg.CN.ChatBase)) {
+		out = append(out, "cn.chat_base")
+	}
+	if oldCfg == nil {
+		if newCfg.Upstash.URL != "" || newCfg.Upstash.Token != "" {
+			out = append(out, "upstash")
+		}
+	} else if oldCfg.Upstash.URL != newCfg.Upstash.URL || oldCfg.Upstash.Token != newCfg.Upstash.Token {
 		out = append(out, "upstash")
 	}
-	out = append(out, "session_sticky.ttl", "session_sticky.gc_interval")
-	out = append(out, "logging.request_archive_enabled", "logging.request_retention_days", "logging.request_archive_max_mb")
-	out = append(out, "server.read_timeout")
+	if changed(oldCfg != nil && oldCfg.SessionSticky.Enabled == newCfg.SessionSticky.Enabled) {
+		out = append(out, "session_sticky.enabled")
+	}
+	if changed(oldCfg != nil && eqDur(oldCfg.SessionTTL, newCfg.SessionTTL)) {
+		out = append(out, "session_sticky.ttl")
+	}
+	if changed(oldCfg != nil && eqDur(oldCfg.SessionGCInterval, newCfg.SessionGCInterval)) {
+		out = append(out, "session_sticky.gc_interval")
+	}
+	if changed(oldCfg != nil && oldCfg.Logging.RequestArchiveEnabled == newCfg.Logging.RequestArchiveEnabled) {
+		out = append(out, "logging.request_archive_enabled")
+	}
+	if changed(oldCfg != nil && eqInt(oldCfg.Logging.RequestRetentionDays, newCfg.Logging.RequestRetentionDays)) {
+		out = append(out, "logging.request_retention_days")
+	}
+	if changed(oldCfg != nil && eqInt(oldCfg.Logging.RequestArchiveMaxMB, newCfg.Logging.RequestArchiveMaxMB)) {
+		out = append(out, "logging.request_archive_max_mb")
+	}
+	if changed(oldCfg != nil && eqDur(oldCfg.ServerReadTimeoutDur, newCfg.ServerReadTimeoutDur)) {
+		out = append(out, "server.read_timeout")
+	}
 	return out
 }
 

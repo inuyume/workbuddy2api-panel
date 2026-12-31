@@ -55,3 +55,26 @@ func (p *Panel) saveConfig(w http.ResponseWriter, r *http.Request) {
 		"restart_required": restartRequired,
 	})
 }
+
+// getPrompt 返回当前生效的系统提示词快照（文本、模式、来源、是否实际注入）。
+func (p *Panel) getPrompt(w http.ResponseWriter, r *http.Request) {
+	if p.cfg.PromptInfo == nil {
+		writeErr(w, http.StatusNotImplemented, "prompt info not available")
+		return
+	}
+	s := p.cfg.PromptInfo()
+	if s.Mode == "" {
+		s.Mode = "passthrough"
+	}
+	if s.Source == "" {
+		s.Source = "builtin"
+	}
+	w.Header().Set("Cache-Control", "no-store")
+	writeJSON(w, http.StatusOK, map[string]any{
+		"ok":       true,
+		"mode":     s.Mode,
+		"text":     s.Text,
+		"source":   s.Source,
+		"injected": s.Injected,
+	})
+}

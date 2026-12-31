@@ -40,7 +40,7 @@ func TestCNChatBaseOverride(t *testing.T) {
 // cn.chat_base 只在装配期生效，面板保存后须提示重启。
 func TestCNChatBaseRequiresRestart(t *testing.T) {
 	cfg := Default()
-	if !slices.Contains(restartRequiredFields(cfg), "cn.chat_base") {
+	if !slices.Contains(restartRequiredFields(nil, cfg), "cn.chat_base") {
 		t.Fatal("cn.chat_base missing from restart-required fields")
 	}
 }

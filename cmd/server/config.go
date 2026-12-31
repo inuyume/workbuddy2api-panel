@@ -189,10 +189,15 @@ type Config struct {
 		// File 提示词文件路径；空 = 内置默认 defaultprompt.md；
 		// 路径非空但不可读 → 启动报错（fail fast，避免静默回落到内置默认）。
 		File string `json:"file"`
+		// Text 内联提示词正文（可选）。非空时优先级高于 File 与内置默认：
+		// 面板在线编辑提示词正文写入本字段，随 config.json 持久化并热生效。
+		Text string `json:"text,omitempty"`
 	} `json:"prompt"`
 
 	// PromptText 解析后的系统提示词文本（custom/append 模式使用）。
 	PromptText string `json:"-"`
+	// promptTextResolved 已解析的提示词文本（含 passthrough 模式预加载值），供热切换使用。
+	promptTextResolved string `json:"-"`
 
 	Upstash struct {
 		URL   string `json:"url"`   // 空 = 纯内存模式；支持完整 rediss:// URL 或 https://xxx.upstash.io host
@@ -666,13 +671,35 @@ func (c *Config) normalizePrompt() error {
 	default:
 		return fmt.Errorf("prompt.mode: %q 不是合法值（passthrough / custom / append）", c.Prompt.Mode)
 	}
+	// 解析提示词文本（优先级：prompt.text 内联正文 > prompt.file > 内置默认）。
+	// custom / append 模式对不可读的 prompt.file fail fast（与原契约一致）；
+	// passthrough 模式保持不读文件、不校验 file 存在性的宽松契约，同时尽力预载文本存内部字段，
+	// 使在线从 passthrough 切到 custom/append（file 为空或 text 已给出时）立即可用、不静默失效。
+	// 对外 PromptText 字段保持原有契约：passthrough 模式下为空串。
 	if c.Prompt.Mode == "custom" || c.Prompt.Mode == "append" {
-		text, err := prompt.Load(c.Prompt.Mode, c.Prompt.File)
-		if err != nil {
-			return err
+		loaded := c.Prompt.Text
+		if loaded == "" {
+			var err error
+			loaded, err = prompt.Load(c.Prompt.Mode, c.Prompt.File)
+			if err != nil {
+				return err
+			}
 		}
-		c.PromptText = text
+		c.promptTextResolved = loaded
+		c.PromptText = loaded
+		return nil
 	}
+	// passthrough：尽力预载，失败回落内置默认不报错。
+	loaded := c.Prompt.Text
+	if loaded == "" {
+		if l, err := prompt.Load(c.Prompt.Mode, c.Prompt.File); err == nil {
+			loaded = l
+		} else {
+			loaded, _ = prompt.Load(c.Prompt.Mode, "")
+		}
+	}
+	c.promptTextResolved = loaded
+	c.PromptText = ""
 	return nil
 }
 

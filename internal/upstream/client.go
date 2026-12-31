@@ -38,7 +38,7 @@ const (
 	ErrContentBlocked                // 内容策略拦截（400 + 审核文案）→ 不罚账号，走降级重试
 	ErrBadParams                     // 请求体解析失败（400 + Unmarshal chat params failed / 11101）→ 请求级错误：不罚号、不轮转，末端 400 透传原文
 	ErrAccountFault                  // 账号级授权/配额故障（11140 request illegal / 14017 trial not activated）→ 冷却轮换，不无限重试
-	ErrChannelRefused                // 11128 request illegal 通道校验失败（上游认为请求不是官方客户端发的）→ 不罚账号
+	ErrChannelRefused                // 通道/形态校验失败（11-128 request illegal、conversation id missing、unapproved channel 等）→ 不罚号、不触发提示词降级
 	ErrModelBlocked                  // 11102「该后端无此模型」→ (账号,模型) 负缓存避让，切模型/切账号
 	ErrWafBlock                      // 403 + 非业务信封体（APISIX WAF 拦截页/空体）→ 账号软冷却 + 抖动退避
 	ErrPromptTooLong                 // 11115「prompt is too long」→ 请求级错误（上下文超限是请求的问题非账号的问题）：不罚号、不轮转，末端透传原文
@@ -175,10 +175,16 @@ func IsAccountRestricted(body string) bool {
 // "request illegal"）。11128 还承载内容审核变体（"blocked by security policy"，
 // 归 ErrContentBlocked），故必须 code + 文案双条件，不能按 code 一刀切。
 func isChannelRefused(body string) bool {
-	if !strings.Contains(strings.ToLower(body), accountRestrictedMsg) {
-		return false
+	lower := strings.ToLower(body)
+	if hasBusinessCode(body, "11-128") {
+		// 11-128 下的审核变体归 ErrContentBlocked；其余形态（request illegal、非标准
+		// JSON {"code":11-128,...}、conversation id missing、首条非 system 等）均为
+		// 通道/形态校验失败 → 不罚号、不触发 system 降级。
+		return !strings.Contains(lower, "blocked by security policy")
 	}
-	return hasBusinessCode(body, "11-128")
+	// 无业务码但明确是渠道/调用授权拒绝（"Illegal API invocation from an unapproved
+	// channel"）：不是内容审核，降级提示词无意义，也不能因此把全局 system 换掉。
+	return strings.Contains(lower, "unapproved channel") || strings.Contains(lower, "illegal api invocation")
 }
 
 // contentBlockedMarkers 内容策略拦截关键词（大小写不敏感子串匹配）。
@@ -189,8 +195,6 @@ func isChannelRefused(body string) bool {
 // 在 applyErrorPolicy 中不罚账号（无冷却/熔断/NoteError），改由网关降级重试。
 var contentBlockedMarkers = []string{
 	"blocked by security policy",
-	"unapproved channel",
-	"illegal api invocation",
 }
 
 // badParamsMarkers 请求体解析失败关键词（issue #41 连带）：HTTP 400 + 上游
@@ -365,10 +369,15 @@ func modelBlockFields(body string) (code, msg string) {
 // hasBusinessCode reports whether a JSON error envelope contains an exact
 // business code in a field named "code". Upstream envelopes vary between
 // top-level and nested error/data objects, so walk the decoded structure.
+// hasBusinessCode 判断 body 是否携带指定业务码 code。
+// 优先按合法 JSON 递归解析（兼容 code 嵌套与字符串/数字双形态）；解析失败时回落
+// 带边界守卫的正则：上游部分网关错误页会原样输出非标准 JSON 形态
+// `{"code":11-128,"msg":"..."}`（code 里的连字符未加引号，json.Unmarshal 会报错），
+// 若只认合法 JSON，11-128 通道校验失败就会漏判成普通 4xx。
 func hasBusinessCode(body, want string) bool {
 	var root any
 	if err := json.Unmarshal([]byte(body), &root); err != nil {
-		return false
+		return hasRawBusinessCode(body, want)
 	}
 	var walk func(any) bool
 	walk = func(value any) bool {
@@ -392,6 +401,37 @@ func hasBusinessCode(body, want string) bool {
 		return false
 	}
 	return walk(root)
+}
+
+// rawCodePatternCache 缓存按 want 编译的宽松 code 匹配正则（want 只有固定几个业务码）。
+var rawCodePatternCache sync.Map // map[string]*regexp.Regexp
+
+func hasRawBusinessCode(body, want string) bool {
+	if strings.TrimSpace(want) == "" {
+		return false
+	}
+	cached, ok := rawCodePatternCache.Load(want)
+	var re *regexp.Regexp
+	if ok {
+		re = cached.(*regexp.Regexp)
+	} else {
+		// 形如 "code"\s*:\s*"?11-128?，后随边界字符由下方手动判定（RE2 不支持前瞻 (?!)）。
+		re = regexp.MustCompile(`"code"\s*:\s*"?` + regexp.QuoteMeta(want))
+		rawCodePatternCache.Store(want, re)
+	}
+	// 检查匹配结束位置后的字符不能是数字/字母/连字符（防止 want="11-128" 误中 "11-1280"）。
+	for _, loc := range re.FindAllStringIndex(body, -1) {
+		end := loc[1]
+		if end >= len(body) {
+			return true
+		}
+		c := body[end]
+		isAlnumOrDash := (c >= '0' && c <= '9') || (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c == '-'
+		if !isAlnumOrDash {
+			return true
+		}
+	}
+	return false
 }
 
 // hasBusinessEnvelope 报告错误 body 是否携带上游业务信封形态（JSON 且含
@@ -585,10 +625,13 @@ func Classify(status int, body string) ErrKind {
 	}
 	// WorkBuddy 11128 / 11140 的 msg 同为 "request illegal"，必须按业务码分流：
 	//   - 11128 = 通道校验失败（displayTips: 可能不是官方客户端发送）→ 账号健康，
-	//     不罚号。误判成 account_fault 会硬禁用正常账号（issue 1849 同款误伤）。
+	//     不罚号、不触发提示词降级。误判成 account_fault 会硬禁用正常账号。
 	//   - 11140 = 账号被上游限制（异常行为/风控）→ account_fault，由 handler 禁用。
 	// 两者都要求 code + 文案双条件，避免 11140 的模型级限流变体被误判（见
 	// IsAccountRestricted 注释）。
+	if hasBusinessCode(body, "11-128") && strings.Contains(lower, "blocked by security policy") {
+		return ErrContentBlocked
+	}
 	if isChannelRefused(body) {
 		return ErrChannelRefused
 	}
@@ -775,6 +818,7 @@ type Client struct {
 	BillingBaseGlobal string
 
 	// GlobalEnabled 是否启用 global realm 路由（config global.enabled，缺省 true）。
+	globalEnabledHot atomic.Pointer[bool] // SetGlobalEnabled 热更值；nil = 回落 GlobalEnabled 字段
 	// false 时即便用户 auth 写了 realm=global 也**不**路由到 global base——
 	// chatBase/billingBase 返回 CN base，路径也走 CN（双保险，与 auth.Realm() 的开关闸呼应）。
 	GlobalEnabled bool
@@ -846,7 +890,21 @@ func (c *Client) globalBillingBase() string {
 // globalOn 报告账号是否路由到 global 上游：GlobalEnabled 开且账号 Realm()==global。
 // 双保险：config 开关是第一道闸（上游侧），auth.Realm() 的开关闸是第二道（账号侧）。
 func (c *Client) globalOn(a *auth.Auth) bool {
-	return c.GlobalEnabled && a != nil && a.Realm() == "global"
+	return c.GlobalEnabledValue() && a != nil && a.Realm() == "global"
+}
+
+// SetGlobalEnabled 原子更新 global 域开关（面板在线改配置 global.enabled 热生效用）。
+// 启动前直接给字段 GlobalEnabled 赋值（如 cmd/trial）仍然有效；热更后以内核原子值为准。
+func (c *Client) SetGlobalEnabled(enabled bool) {
+	c.globalEnabledHot.Store(&enabled)
+}
+
+// GlobalEnabledValue 返回当前生效的 global 开关；未调用过 SetGlobalEnabled 时回落公开字段 GlobalEnabled。
+func (c *Client) GlobalEnabledValue() bool {
+	if v := c.globalEnabledHot.Load(); v != nil {
+		return *v
+	}
+	return c.GlobalEnabled
 }
 
 // 路径常量：CN 与 global 共用的 chat 出站路径（/v2 单路径）。

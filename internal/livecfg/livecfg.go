@@ -16,11 +16,18 @@ import (
 
 // Snapshot 一次读取的不可变配置视图。
 type Snapshot struct {
-	APIKey               string        // 网关/面板共同鉴权密钥；空 = 不鉴权
-	SoftCooldown         time.Duration // 429 软冷却基数（<=0 时调用方回退内置默认）
-	SanitizeFingerprints bool          // 出站请求体指纹脱敏
-	RecordClientInfo     bool          // 请求日志是否记录调用来源（客户端 IP / UA）
+	APIKey               string              // 网关/面板共同鉴权密钥；空 = 不鉴权
+	SoftCooldown         time.Duration       // 429 软冷却基数（<=0 时调用方回退内置默认）
+	SanitizeFingerprints bool                // 出站请求体指纹脱敏
+	RecordClientInfo     bool                // 请求日志是否记录调用来源（客户端 IP / UA）
 	HiddenModels         map[string]struct{} // 精确隐藏的模型 id（已归一化为 "cn:x"/"global:x" 全量形式）；nil = 不隐藏
+	// GlobalEnabled global realm 路由开关（config global.enabled）。指针而非裸 bool：
+	// 区分「本快照未设置（nil → 回退静态装配值）」与「显式关闭（false）」。
+	GlobalEnabled *bool
+	// PromptMode "passthrough" / "custom" / "append"。空串 = 本快照未设置（回退静态装配值）。
+	PromptMode string
+	// PromptText custom/append 模式注入的提示词文本；PromptMode 非空时即本快照的权威值。
+	PromptText string
 }
 
 // Holder 原子持有当前快照。

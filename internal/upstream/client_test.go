@@ -48,10 +48,21 @@ func TestClassify(t *testing.T) {
 		{200, `{"code":1,"msg":"model usage limit exceeded"}`, ErrSoftRate},
 		{200, `{"code":1,"msg":"too many requests"}`, ErrSoftRate},
 		{500, `rate-limited upstream`, ErrSoftRate}, // 限流文案优先于 5xx 分类
-		// 内容策略拦截（HTTP 400 + 审核文案）：误报信号，不罚账号，走降级重试。
-		{400, `Illegal API invocation from an unapproved channel`, ErrContentBlocked},
+		// 渠道/调用授权拒绝（无 code）：归 ErrChannelRefused（不触发 system 提示词降级、不罚号）。
+		{400, `Illegal API invocation from an unapproved channel`, ErrChannelRefused},
+		{403, `Illegal API invocation from an unapproved channel`, ErrChannelRefused},
+		{400, `unapproved channel`, ErrChannelRefused},
+		{400, `illegal api invocation`, ErrChannelRefused},
+		// 内容策略拦截（HTTP 400 + 明确审核文案）：误报信号，不罚账号，走降级重试。
 		{400, `{"code":"11-128","msg":"blocked by security policy"}`, ErrContentBlocked},
-		{400, `unapproved channel`, ErrContentBlocked},
+		{403, `{"code":"11-128","msg":"blocked by security policy"}`, ErrContentBlocked},
+		// 11-128 的其他 msg 变体（含上游非标准 JSON 形态 code:11-128 未加引号）均归通道校验失败：
+		{400, `{"code":11-128,"msg":"request illegal"}`, ErrChannelRefused},
+		{400, `{ "code" : 11-128 , "msg" : "conversation id missing" }`, ErrChannelRefused},
+		{400, `{"code":"11-128","msg":"first message is not system prompt"}`, ErrChannelRefused},
+		{400, `{"code":"11-128","msg":"conversation id missing"}`, ErrChannelRefused},
+		// 前缀近似 code 不可误中（11-1280 ≠ 11-128），回落普通 ErrClient：
+		{400, `{"code":11-1280,"msg":"other error"}`, ErrClient},
 		// 通用 4xx（非审核文案）：仍判 ErrClient，只换号不罚。
 		{400, `bad request`, ErrClient},
 		// ErrBadParams：请求体解析失败（HTTP 400 + Unmarshal chat params failed / code 11101）。

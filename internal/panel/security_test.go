@@ -185,3 +185,14 @@ func TestAuthLayerBehavior(t *testing.T) {
 		t.Error("valid key must pass the auth layer")
 	}
 }
+
+// TestIndexHTMLNoCache 回归：入口 index.html 文件名不含 hash，必须带 no-cache，
+// 防止浏览器缓存旧 HTML 引用升级后已不存在的旧 hash 静态资源。
+func TestIndexHTMLNoCache(t *testing.T) {
+	p := newTestPanel()
+	rec := httptest.NewRecorder()
+	p.ServeHTTP(rec, httptest.NewRequest("GET", "/panel/", nil))
+	if got := rec.Header().Get("Cache-Control"); !strings.Contains(got, "no-cache") {
+		t.Fatalf("index.html Cache-Control = %q, want no-cache", got)
+	}
+}
