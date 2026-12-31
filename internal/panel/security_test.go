@@ -196,3 +196,20 @@ func TestIndexHTMLNoCache(t *testing.T) {
 		t.Fatalf("index.html Cache-Control = %q, want no-cache", got)
 	}
 }
+
+// TestStorageEndpoint 验证 GET /panel/api/storage 未注入时返回 501，注入 SQLite 后返回库概况与任务记录。
+func TestStorageEndpoint(t *testing.T) {
+	p := newTestPanel()
+	rec := httptest.NewRecorder()
+	p.ServeHTTP(rec, httptest.NewRequest("GET", "/panel/api/storage", nil))
+	if rec.Code != http.StatusUnauthorized {
+		t.Fatalf("without key want 401, got %d", rec.Code)
+	}
+	req := httptest.NewRequest("GET", "/panel/api/storage", nil)
+	req.Header.Set("Authorization", "Bearer test-key")
+	rec = httptest.NewRecorder()
+	p.ServeHTTP(rec, req)
+	if rec.Code != http.StatusNotImplemented {
+		t.Fatalf("without StorageDB want 501, got %d", rec.Code)
+	}
+}

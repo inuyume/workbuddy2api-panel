@@ -62,6 +62,11 @@ type Config struct {
 	// panel 在 scheduler 之后构造，用 SetGrowthHook 事后挂载；nil 时到点跳过。
 	GrowthHook func()
 
+	// RunObserver 可选的单账号任务执行观测回调（例如落库到 SQLite task_runs）。
+	// 在签到 / 活跃上报 / Token 保活 / 余额刷新单账号执行结束时同步调用；
+	// 必须保持快速非阻塞语义（只写本地小队列或轻量写库），nil = 不观测。
+	RunObserver func(taskType, uid, nickname, status, detail string)
+
 	// TaskSweepHook 任务补领清扫回调（panel.RunTaskSweepOnce：把「已达标未领」
 	// 的任务奖励领掉，不跑任何行为链路）。与 GrowthHook 同款延迟挂载；nil 时
 	// ticker 到点跳过。见 issue #174：成长队列与「一键完成」都不负责这条补领链路。
@@ -126,6 +131,23 @@ func New(cfg Config) *Scheduler {
 }
 
 // ExpiringSoonWindow 返回当前快过期路由窗口（读取时与热配置写在 schedMu 下同步）。
+// SetRunObserver 注入任务执行观测回调（运行期或启动装配期设置）。
+func (s *Scheduler) SetRunObserver(fn func(taskType, uid, nickname, status, detail string)) {
+	s.schedMu.Lock()
+	s.cfg.RunObserver = fn
+	s.schedMu.Unlock()
+}
+
+func (s *Scheduler) observeRun(taskType, uid, nickname, status, detail string) {
+	s.schedMu.Lock()
+	fn := s.cfg.RunObserver
+	s.schedMu.Unlock()
+	if fn != nil {
+		defer func() { _ = recover() }()
+		fn(taskType, uid, nickname, status, detail)
+	}
+}
+
 func (s *Scheduler) ExpiringSoonWindow() time.Duration {
 	s.schedMu.Lock()
 	defer s.schedMu.Unlock()
@@ -486,18 +508,17 @@ func (s *Scheduler) RunCheckinNow() {
 		// credit_floor 判定与面板额度展示的唯一数据源）。
 		if !a.IsEnterprise() {
 			if err := s.cfg.Upstream.DailyCheckin(a); err != nil {
-				// "今天已签到"是幂等成功（上游对重复签到返回 code!=0），不再当失败打 error 行。
 				if upstream.IsAlreadyCheckin(err) {
 					s.cfg.Pool.NoteCheckinDone(st.UID)
+					s.observeRun("checkin", st.UID, st.Nickname, "skipped", "already checked in today")
 					log.Printf("checkin %s: 今天已签到（幂等）", logfmt.Label(st.UID, st.Nickname))
 				} else {
+					s.observeRun("checkin", st.UID, st.Nickname, "failed", err.Error())
 					log.Printf("checkin %s: %v", logfmt.Label(st.UID, st.Nickname), err)
 				}
-				// 其余业务错误也继续走余额查询
 			} else {
-				// 首次签到成功此前静默——排查「签到到底跑没跑」时无迹可循（幂等行只在
-				// 重复触发时出现），成功也落一行。
 				s.cfg.Pool.NoteCheckinDone(st.UID)
+				s.observeRun("checkin", st.UID, st.Nickname, "success", "daily checkin ok")
 				log.Printf("checkin %s: 签到成功", logfmt.Label(st.UID, st.Nickname))
 			}
 		}
@@ -568,9 +589,11 @@ func (s *Scheduler) runActivity(ctx context.Context) {
 		first = false
 		cid := fmt.Sprintf("wb2api-%d", time.Now().UnixMilli())
 		if err := s.cfg.Upstream.ReportChatActivity(a, cid, ""); err != nil {
+			s.observeRun("activity", a.UID, a.Nickname, "failed", err.Error())
 			log.Printf("activity %s: %v", logfmt.Label(a.UID, a.Nickname), err)
 			continue
 		}
+		s.observeRun("activity", a.UID, a.Nickname, "success", "activity reported")
 		s.checkActivityStreak(a) // 上报成功 → 回读 streak 自检
 	}
 }
@@ -614,15 +637,18 @@ func (s *Scheduler) RunKeepaliveNow() {
 			continue
 		}
 		if err := s.cfg.Upstream.RefreshToken(a); err != nil {
+			s.observeRun("keepalive", st.UID, st.Nickname, "failed", err.Error())
 			log.Printf("keepalive %s: %v", logfmt.Label(st.UID, st.Nickname), err)
 			var ue *upstream.Error
 			if errors.As(err, &ue) && ue.Kind == upstream.ErrSessionDead && !st.Disabled {
 				if s.cfg.Pool.NoteSessionDead(st.UID) {
+					s.observeRun("keepalive", st.UID, st.Nickname, "failed", "session dead threshold reached, account disabled")
 					log.Printf("keepalive %s: 连续 %d 次 12153 session dead — 禁用", logfmt.Label(st.UID, st.Nickname), pool.SessionDeadThreshold())
 				}
 			}
 			continue
 		}
+		s.observeRun("keepalive", st.UID, st.Nickname, "success", "token refreshed")
 		s.cfg.Pool.ClearSessionDead(st.UID) // 刷新成功清误判计数，失败不该累计
 		if err := a.SaveAtomic(); err != nil {
 			log.Printf("keepalive %s save: %v", logfmt.Label(st.UID, st.Nickname), err)
@@ -679,7 +705,7 @@ func (s *Scheduler) RunBalanceRefreshNow() {
 				EarliestRemaining: earliestRemaining,
 				ExpiryBuckets:     poolExpiryBuckets(buckets),
 			})
-			}(a, st.UID)
+		}(a, st.UID)
 	}
 	wg.Wait()
 	s.lastBalanceRefresh.Store(time.Now().UnixNano())

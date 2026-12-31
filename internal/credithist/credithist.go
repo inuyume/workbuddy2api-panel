@@ -52,13 +52,28 @@ type diskFile struct {
 	Entries  []Entry          `json:"entries"`
 }
 
-// Ledger 并发安全的积分账本。path 为空 = 纯内存（不落盘）。
+// BlobBackend 账本快照存取接口（例如 SQLite kv_blobs）。Load 无数据时返回 os.ErrNotExist 或 ok=false。
+type BlobBackend interface {
+	Load() (data []byte, err error)
+	Save(payload []byte) error
+}
+
+// Ledger 并发安全的积分账本。path 为空且 backend 为 nil = 纯内存（不落盘）。
 type Ledger struct {
 	mu       sync.Mutex
 	path     string
+	backend  BlobBackend
 	max      int
 	snapshot map[string]int64
 	entries  []Entry // 时间升序
+}
+
+// NewWithBackend 创建使用指定后端持久化的积分账本（优先于磁盘 JSON 文件）。
+func NewWithBackend(b BlobBackend, maxEntries int) *Ledger {
+	l := New("", maxEntries)
+	l.backend = b
+	l.load()
+	return l
 }
 
 // New 创建账本；path 非空且文件存在时加载既有快照与流水。加载失败只记日志、
@@ -74,6 +89,19 @@ func New(path string, maxEntries int) *Ledger {
 
 // load 读回快照与流水（无文件 = 空账本，不是错误）。
 func (l *Ledger) load() {
+	if l.backend != nil {
+		raw, err := l.backend.Load()
+		if err != nil {
+			if !os.IsNotExist(err) {
+				log.Printf("[credithist] 后端读取失败（从空账本开始）: %v", err)
+			}
+			return
+		}
+		if len(raw) > 0 {
+			l.applyBytes(raw)
+		}
+		return
+	}
 	if l.path == "" {
 		return
 	}
@@ -84,18 +112,7 @@ func (l *Ledger) load() {
 		}
 		return
 	}
-	var f diskFile
-	if err := json.Unmarshal(raw, &f); err != nil {
-		log.Printf("[credithist] 解析 %s 失败（从空账本开始）: %v", l.path, err)
-		return
-	}
-	if f.Snapshot != nil {
-		l.snapshot = f.Snapshot
-	}
-	l.entries = f.Entries
-	if len(l.entries) > l.max {
-		l.entries = append([]Entry(nil), l.entries[len(l.entries)-l.max:]...)
-	}
+	l.applyBytes(raw)
 	log.Printf("[credithist] 已恢复 %d 条积分流水 / %d 个余额基线（%s）",
 		len(l.entries), len(l.snapshot), l.path)
 }
@@ -175,7 +192,35 @@ func (l *Ledger) Read(limit int) []Entry {
 
 // write 原子写盘（临时文件 + rename，与 usage.Recorder 同口径）。失败只记日志：
 // 留痕是旁路观测，不能反过来影响余额刷新主流程。
+func (l *Ledger) applyBytes(raw []byte) {
+	var f diskFile
+	if err := json.Unmarshal(raw, &f); err != nil {
+		log.Printf("[credithist] 解析 %s 失败（从空账本开始）: %v", l.sourceLabel(), err)
+		return
+	}
+	if f.Snapshot != nil {
+		l.snapshot = f.Snapshot
+	}
+	l.entries = f.Entries
+	if len(l.entries) > l.max {
+		l.entries = append([]Entry(nil), l.entries[len(l.entries)-l.max:]...)
+	}
+}
+
+func (l *Ledger) sourceLabel() string {
+	if l.backend != nil {
+		return "sqlite"
+	}
+	return l.path
+}
+
 func (l *Ledger) write(raw []byte) {
+	if l.backend != nil {
+		if err := l.backend.Save(raw); err != nil {
+			log.Printf("[credithist] 写入后端失败: %v", err)
+		}
+		return
+	}
 	if l.path == "" {
 		return
 	}

@@ -94,7 +94,7 @@ export interface Metrics {
   avg_duration_ms: number
   in_flight: number
   recent: RequestEvent[] | null
-  archive: { enabled: boolean; bytes: number; dropped_writes: number; last_error?: string }
+  archive: { enabled: boolean; bytes: number; dropped_writes: number; last_error?: string; backend?: string }
 }
 
 export interface CreditPackage {

@@ -21,7 +21,7 @@ type Config struct {
 	Listen    string `json:"listen"`     // ":7863"
 	APIKey    string `json:"api_key"`    // 空 = 不鉴权
 	AuthDir   string `json:"auth_dir"`   // ./auths
-	StateFile string `json:"state_file"` // ./data/state.json
+	StateFile string `json:"state_file"` // ./data/state.json（仅用于推导数据目录：SQLite 为同目录 workbuddy.db，池运行态/用量/积分/日志均入 SQLite）
 	// DNSServers 出站解析用的 DNS 服务器（空 = 系统解析器）；也可用 WB2A_DNS 覆盖。
 	// Android/magisk 模块里没有 /etc/resolv.conf，必须显式指定，否则解析全落本机 :53。
 	DNSServers []string `json:"dns_servers,omitempty"`
@@ -32,11 +32,11 @@ type Config struct {
 	} `json:"panel"`
 
 	Logging struct {
-		// RequestArchiveEnabled 请求元数据 JSONL 归档开关，缺省 true。
+		// RequestArchiveEnabled 请求元数据归档开关（写入 SQLite request_logs 表），缺省 true。
 		RequestArchiveEnabled bool `json:"request_archive_enabled"`
 		// RequestRetentionDays 归档保留天数，缺省 7；<=0 回落默认。
 		RequestRetentionDays int `json:"request_retention_days"`
-		// RequestArchiveMaxMB 归档总上限（MiB），缺省 100；<=0 回落默认。
+		// RequestArchiveMaxMB 请求日志归档大小上限（MiB，用于触发旧记录清理），缺省 100；<=0 回落默认。
 		RequestArchiveMaxMB int `json:"request_archive_max_mb"`
 		// RequestClientInfo 是否在请求日志（归档事件 + stdout 流水行 + 面板运行
 		// 日志）里记录调用来源：客户端 IP 与 User-Agent。缺省 true。

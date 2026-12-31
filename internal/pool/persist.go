@@ -25,6 +25,14 @@ type snapshot struct {
 	SavedAt time.Time `json:"saved_at"`
 }
 
+// StateBackend 本地池状态持久化接口（文件或 SQLite）。实现必须保证 SaveStateData 原子替换语义。
+type StateBackend interface {
+	// LoadStateData 返回上次保存的状态与写入时间；从未保存过时返回 os.ErrNotExist。
+	LoadStateData() (data []byte, modTime time.Time, err error)
+	// SaveStateData 原子写入并返回写入时间。
+	SaveStateData(data []byte) (time.Time, error)
+}
+
 // Pool 账号池。
 type StoreSnapshotter interface {
 	SaveState(data []byte)
@@ -42,21 +50,34 @@ type StoreSnapshotter interface {
 // （SyncToDir 只增删不入值：值只能来自本地 load 或本函数采用快照）。
 func (p *Pool) RestoreFromSnapshot() {
 	store := p.store
-	if store == nil || p.stateFp == "" {
+	if store == nil || (p.stateFp == "" && p.stateBackend == nil) {
 		return
 	}
-	localInfo, localErr := os.Stat(p.stateFp)
+	var localMod time.Time
+	var localErr error
+	if p.stateBackend != nil {
+		_, mtime, err := p.stateBackend.LoadStateData()
+		if err == nil {
+			localMod = mtime
+		} else {
+			localErr = err
+		}
+	} else if info, err := os.Stat(p.stateFp); err != nil {
+		localErr = err
+	} else {
+		localMod = info.ModTime()
+	}
 	raw, ok := store.LoadState()
 	if !ok {
 		if localErr == nil {
-			log.Printf("pool: 恢复来源=本地 state.json（无 Redis 快照）")
+			log.Printf("pool: 恢复来源=%s（无 Redis 快照）", p.localStateLabel())
 		}
 		return
 	}
 	var snap snapshot
 	if json.Unmarshal(raw, &snap) != nil || snap.SavedAt.IsZero() {
 		// 快照无 savedAt：无法比较新旧，本地优先。
-		log.Printf("pool: 恢复来源=本地 state.json（Redis 快照无 saved_at）")
+		log.Printf("pool: 恢复来源=%s（Redis 快照无 saved_at）", p.localStateLabel())
 		return
 	}
 	if localErr != nil {
@@ -71,14 +92,14 @@ func (p *Pool) RestoreFromSnapshot() {
 			snap.SavedAt.Format(time.RFC3339), localErr)
 		return
 	}
-	if !localInfo.ModTime().After(snap.SavedAt) {
+	if !localMod.After(snap.SavedAt) {
 		// 快照不早于本地 → 采用快照。
 		p.adoptSnapshot(snap)
 		log.Printf("pool: 恢复来源=Redis 快照 (saved_at=%s)", snap.SavedAt.Format(time.RFC3339))
 		return
 	}
 	// 走到这里必然是「本地存在且严格新于快照」，日志结论属实。
-	log.Printf("pool: 恢复来源=本地 state.json（较新于 Redis 快照 %s）", snap.SavedAt.Format(time.RFC3339))
+	log.Printf("pool: 恢复来源=%s（较新于 Redis 快照 %s）", p.localStateLabel(), snap.SavedAt.Format(time.RFC3339))
 }
 
 // Acquire 为账号占一个在途名额；false 表示该账号已达上限（或不存在）。
@@ -116,10 +137,37 @@ func (p *Pool) Flush() {
 	p.mu.Unlock()
 }
 
+// NewWithBackend 使用外部持久化后端（例如 SQLite）创建账号池，替代本地 state.json 落盘。
+// Redis 快照镜像逻辑与 New(stateFp) 完全一致（RestoreFromSnapshot 按各自写入时间择新）。
+func NewWithBackend(b StateBackend) *Pool {
+	p := New("")
+	p.stateBackend = b
+	if b != nil {
+		p.load()
+		p.startFlusher()
+	}
+	return p
+}
+
+func (p *Pool) localStateLabel() string {
+	if p.stateBackend != nil {
+		return "SQLite (pool_state)"
+	}
+	return "本地 state.json"
+}
+
 // Add 加入账号；已存在则保留原状态、更新凭证（upsert 单账号，不影响其他账号）。
 func (p *Pool) load() {
-	raw, err := os.ReadFile(p.stateFp)
-	if err != nil {
+	var (
+		raw []byte
+		err error
+	)
+	if p.stateBackend != nil {
+		raw, _, err = p.stateBackend.LoadStateData()
+	} else {
+		raw, err = os.ReadFile(p.stateFp)
+	}
+	if err != nil || len(raw) == 0 {
 		return
 	}
 	var sf stateFile
@@ -238,10 +286,34 @@ func (p *Pool) applySnapshotLocked(s snapshot) {
 	p.restoreSchedulingLocked(s.Scheduling)
 }
 func (p *Pool) saveLocked() {
-	if p.stateFp == "" {
+	if p.stateFp == "" && p.stateBackend == nil {
 		return
 	}
 	sf := p.stateOverviewLocked()
+	if p.stateBackend != nil {
+		compact, err := json.Marshal(sf)
+		if err != nil {
+			p.notePersistFail(err)
+			return
+		}
+		mtime, err := p.stateBackend.SaveStateData(compact)
+		if err != nil {
+			p.notePersistFail(err)
+			return
+		}
+		_ = mtime
+		p.lastLocalSavedAt = time.Now()
+		if p.persistFails > 0 {
+			log.Printf("pool: %s 落盘恢复（此前连续失败 %d 次）", p.localStateLabel(), p.persistFails)
+			p.persistFails = 0
+		}
+		if p.store != nil {
+			if snapRaw, serr := json.Marshal(snapshot{stateFile: sf, SavedAt: p.lastLocalSavedAt}); serr == nil {
+				p.store.SaveState(snapRaw)
+			}
+		}
+		return
+	}
 	raw, err := json.MarshalIndent(sf, "", "  ")
 	if err != nil {
 		p.notePersistFail(err)
@@ -259,6 +331,7 @@ func (p *Pool) saveLocked() {
 		p.notePersistFail(err)
 		return
 	}
+	p.lastLocalSavedAt = time.Now()
 	if p.persistFails > 0 {
 		// 从连续失败中恢复：打一条恢复日志，避免"错误打完却无人知道已恢复"。
 		log.Printf("pool: state.json 落盘恢复（此前连续失败 %d 次）", p.persistFails)

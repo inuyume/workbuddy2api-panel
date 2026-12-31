@@ -29,7 +29,7 @@ function Requests({metrics}:{metrics:Metrics}){
   const records=archive ? query.data?.entries??[] : (metrics.recent??[]).filter(e=>(!start || timestamp(e.time)>=start)&&(!end || timestamp(e.time)<=end))
   const rows=records.filter(e=>requestMatches(e,filters.q,filters.outcome))
   const a=metrics.archive
-  return <Section title="请求记录" description={archive?`归档 ${fmt(Math.ceil(a.bytes/1024))} KB，丢弃 ${fmt(a.dropped_writes)} 条`:'归档已关闭，仅显示内存中最近 100 条请求。'} tools={archive && bounds && <Refresh query={query}/>}>
+  return <Section title="请求记录" description={archive?`${a.backend==='sqlite'?'SQLite 存储':'文件归档'} ${fmt(Math.ceil(a.bytes/1024))} KB，丢弃 ${fmt(a.dropped_writes)} 条`:'归档已关闭，仅显示内存中最近 100 条请求。'} tools={archive && bounds && <Refresh query={query}/>}>
     {a.last_error && <p className="mb-2 text-destructive">归档错误：{a.last_error}</p>}
     <div className="toolbar mb-4"><FilterInput label="搜索 IP、UA、模型、账号、请求 ID"/>
       <Choice label="结果" value={filters.outcome??''} items={{'':'全部结果',...outcomes}} onChange={outcome=>update({outcome})}/><TimeRange defaultRange="0"/>

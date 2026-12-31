@@ -20,6 +20,7 @@ import (
 	"github.com/linguo2625469/workbuddy2api-panel/internal/auth"
 	"github.com/linguo2625469/workbuddy2api-panel/internal/credithist"
 	"github.com/linguo2625469/workbuddy2api-panel/internal/livecfg"
+	"github.com/linguo2625469/workbuddy2api-panel/internal/logfmt"
 	"github.com/linguo2625469/workbuddy2api-panel/internal/panel"
 	"github.com/linguo2625469/workbuddy2api-panel/internal/pool"
 	"github.com/linguo2625469/workbuddy2api-panel/internal/redisstore"
@@ -27,19 +28,18 @@ import (
 	"github.com/linguo2625469/workbuddy2api-panel/internal/scheduler"
 	"github.com/linguo2625469/workbuddy2api-panel/internal/server"
 	"github.com/linguo2625469/workbuddy2api-panel/internal/session"
+	"github.com/linguo2625469/workbuddy2api-panel/internal/storage"
 	"github.com/linguo2625469/workbuddy2api-panel/internal/upstream"
 	"github.com/linguo2625469/workbuddy2api-panel/internal/usage"
 )
 
 // appVersion 网关版本（fork 版：面板 + 任务体系），透出到 /panel/api/overview。
-const appVersion = "1.13.0-panel"
-
-// usagePathFor 由 state 文件路径推出用量文件路径：同目录、文件名 usage.json。
-// 这样 config 里改 state_file 时用量数据跟着走，不需要额外配置项。
-func usagePathFor(stateFile string) string { return stateSibling(stateFile, "usage.json") }
+const appVersion = "1.14.0-panel"
 
 // stateSibling 返回与 state 文件同目录的指定文件名路径（相对路径场景回落当前目录）。
-// usage.json（用量记录）与 output_probes.json（模型上限探测）共用本规则。
+// SQLite 主库 workbuddy.db 与保留的 model.json / output_probes.json 均由此推导位置，
+// 因此修改 state_file 的目录即可把数据库一并迁移到新目录（state_file 文件名本身不再产生 JSON 落盘）。
+// workbuddy.db（SQLite 主库）与 output_probes.json（模型上限探测）共用本规则。
 func stateSibling(stateFile, name string) string {
 	dir := filepath.Dir(stateFile)
 	if dir == "" || dir == "." {
@@ -82,11 +82,36 @@ func main() {
 	// redisstore：未配置/连接失败 → Noop（纯内存模式，一切功能照常）。
 	store := redisstore.New(cfg.Upstash.URL, cfg.Upstash.Token)
 
-	p := pool.New(cfg.StateFile)
-	// 停机序：先 pool.Close()（最后一次 Flush → SaveState 已提交到 store），
-	// 再 store.Close() 排空在途异步写（最后一笔 Redis 镜像必须写完才关连接）。
+	// SQLite 持久化底座（纯 Go 驱动，CGO_ENABLED=0）：存放账号池运行态、用量桶、
+	// 积分变动账本、请求元数据日志与定时任务执行历史。config.json 与 auths/*.json 仍为文件。
+	// 数据库文件与 state_file 同目录（默认 ./data/workbuddy.db），首次打开时自动把旧版
+	// state.json / usage.json / credit-history.json / request-logs/*.jsonl 一次性导入并改名为 .migrated-bak。
+	dataDir := stateSibling(cfg.StateFile, "workbuddy.db")
+	sqliteDB, serr := storage.Open(dataDir)
+	if serr != nil {
+		log.Fatalf("open sqlite database %s: %v", dataDir, serr)
+	}
+	migRes := sqliteDB.MigrateLegacyFiles(filepath.Dir(dataDir))
+	if len(migRes.Warnings) > 0 {
+		for _, w := range migRes.Warnings {
+			log.Printf("WARN: [storage] 旧文件迁移告警: %s", w)
+		}
+	}
+	taskRunWriter := storage.NewAsyncTaskRunWriter(sqliteDB, 1024)
+
+	p := pool.NewWithBackend(sqliteDB.PoolStateBackend())
+	// 停机序（defer 后进先出）：
+	//   1) requestLog.Close() 先排空请求日志队列并提交最后一批事务（注册在最晚位置先执行）；
+	//   2) rec.Stop() 刷盘用量桶到 SQLite；
+	//   3) 本闭包：p.Close() 刷盘池运行态 → taskRunWriter.Close() 排空任务记录 →
+	//      SQLite WAL checkpoint → sqliteDB.Close() → store.Close()（排空 Redis 异步镜像）。
 	defer func() {
 		p.Close()
+		taskRunWriter.Close()
+		ctxCk, cancelCk := context.WithTimeout(context.Background(), 3*time.Second)
+		sqliteDB.Checkpoint(ctxCk)
+		cancelCk()
+		_ = sqliteDB.Close()
 		_ = store.Close()
 	}()
 	p.SetStore(store)
@@ -265,37 +290,52 @@ func main() {
 		PromptMode:           cfg.Prompt.Mode,
 		PromptText:           cfg.promptTextResolved,
 	})
-	// 用量记录器：与 state 文件同目录，随 state_file 配置一起搬移。
-	// datapath 由 state 文件路径推出，避免再加一个配置项。
-	usagePath := usagePathFor(cfg.StateFile)
-	rec := usage.New(usagePath)
+	// 用量记录器：数据写入 SQLite kv_blobs（命名空间 usage_buckets），位置随 state_file 目录搬移。
+	rec := usage.NewWithBackend(sqliteDB.UsageBackend())
 	rec.Start()
 	defer rec.Stop()
-	log.Printf("[usage] 逐请求用量记录已启用: %s (%s)", usagePath, rec.Describe())
+	log.Printf("[usage] 逐请求用量记录已启用（SQLite %s，%s）", sqliteDB.Path(), rec.Describe())
 
-	// 请求指标始终启用；JSONL 归档只写脱敏元数据，写盘失败不影响聊天请求。
-	requestLog := reqlog.New(reqlog.Config{
-		Dir:           stateSibling(cfg.StateFile, "request-logs"),
+	// 请求指标始终启用；归档写入 SQLite request_logs 表（只写脱敏元数据，写盘失败不影响聊天请求）。
+	reqLogBackend := storage.NewReqLogStore(sqliteDB, storage.ReqLogOptions{
 		Enabled:       cfg.Logging.RequestArchiveEnabled,
 		RetentionDays: cfg.Logging.RequestRetentionDays,
 		MaxBytes:      int64(cfg.Logging.RequestArchiveMaxMB) << 20,
 	})
+	requestLog := reqlog.New(reqlog.Config{
+		Enabled: cfg.Logging.RequestArchiveEnabled,
+		Backend: reqLogBackend,
+	})
 	defer requestLog.Close()
 	rs := requestLog.Snapshot().Archive
 	if rs.Enabled {
-		log.Printf("[reqlog] 请求指标已启用；JSONL 归档 %s（保留 %d 天，上限 %d MiB）",
+		log.Printf("[reqlog] 请求指标已启用；SQLite 归档 %s（保留 %d 天，上限 %d MiB）",
 			rs.Dir, cfg.Logging.RequestRetentionDays, cfg.Logging.RequestArchiveMaxMB)
 	} else {
-		log.Printf("[reqlog] 请求指标已启用；JSONL 归档已关闭")
+		log.Printf("[reqlog] 请求指标已启用；SQLite 归档已关闭")
 	}
 
 	// 积分历史：把每次真实查到的余额与上一次比对，变动即留痕（新账号首次只建
 	// 基线）。挂载在余额查询路径上（upstream 的余额观察者），签到 / 活跃上报 /
 	// 旅行 / 保活 / 面板手动刷新全覆盖——上游只在少数渠道落金额日志，比对余额
-	// 是唯一可靠的口径。与 state/usage/request-logs 同目录，随 state_file 搬移。
-	creditHist := credithist.New(stateSibling(cfg.StateFile, "credit-history.json"), 2000)
+	// 是唯一可靠的口径。数据写入 SQLite kv_blobs（命名空间 credit_history）。
+	creditHist := credithist.NewWithBackend(sqliteDB.CreditHistoryBackend(), 2000)
 	up.SetCreditObserver(creditHist.Observe)
-	log.Printf("[credithist] 积分历史已启用: %s", stateSibling(cfg.StateFile, "credit-history.json"))
+	log.Printf("[credithist] 积分历史已启用（SQLite %s）", sqliteDB.Path())
+
+	// 定时任务执行结果落 task_runs 表（非阻塞队列），重启后仍能核对历史签到/保活执行。
+	sch.SetRunObserver(func(taskType, uid, nickname, status, detail string) {
+		now := time.Now()
+		taskRunWriter.Enqueue(storage.TaskRun{
+			StartedAt:  now,
+			FinishedAt: now,
+			TaskType:   taskType,
+			UID:        uid,
+			Account:    logfmt.Label(uid, nickname),
+			Status:     status,
+			Detail:     detail,
+		})
+	})
 
 	pn := panel.New(panel.Config{
 		Pool:        p,
@@ -321,6 +361,7 @@ func main() {
 		},
 		// 积分历史账本（只读展示；写入由上面的余额观察者完成）。
 		CreditHistory: creditHist,
+		StorageDB:     sqliteDB,
 		PromptInfo: func() panel.PromptSnapshot {
 			snap := live.Load()
 			mode := snap.PromptMode

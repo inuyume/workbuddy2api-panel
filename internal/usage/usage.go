@@ -78,9 +78,16 @@ type file struct {
 }
 
 // Recorder 并发安全的用量记录器。
+// BlobBackend 用量桶快照存取接口（例如 SQLite kv_blobs）。
+type BlobBackend interface {
+	Load() (data []byte, err error)
+	Save(payload []byte) error
+}
+
 type Recorder struct {
 	mu      sync.Mutex
 	path    string
+	backend BlobBackend
 	buckets map[string]*bucket // key: scope|realm|uid|model|rate
 	dirty   bool
 	started time.Time
@@ -103,6 +110,16 @@ func New(path string) *Recorder {
 		if err := r.load(); err != nil {
 			log.Printf("[usage] 读取 %s 失败（从零开始）: %v", path, err)
 		}
+	}
+	return r
+}
+
+// NewWithBackend 创建使用指定后端持久化的用量记录器（替代本地 usage.json）。
+func NewWithBackend(b BlobBackend) *Recorder {
+	r := New("")
+	r.backend = b
+	if err := r.load(); err != nil {
+		log.Printf("[usage] 从后端加载用量失败（从零开始）: %v", err)
 	}
 	return r
 }
@@ -149,13 +166,13 @@ type Delta struct {
 	HasCredit        bool
 	ModelRate        string
 	// CacheHitTokens / CacheMissTokens 前缀缓存命中/未命中观测（issue #92）。
-	HasCacheTokens   bool
-	CacheHitTokens   int64
-	CacheMissTokens  int64
-	LatencyMs        int64
-	HasLatency       bool
-	TokensPerSecond  float64
-	HasTPS           bool
+	HasCacheTokens  bool
+	CacheHitTokens  int64
+	CacheMissTokens int64
+	LatencyMs       int64
+	HasLatency      bool
+	TokensPerSecond float64
+	HasTPS          bool
 }
 
 // Add 记录一次请求尝试。
@@ -287,13 +304,34 @@ func (r *Recorder) Rollup(now time.Time) {
 // ---------------------------------------------------------------- 持久化 ----
 
 func (r *Recorder) load() error {
-	raw, err := os.ReadFile(r.path)
-	if err != nil {
-		if os.IsNotExist(err) {
-			return nil
+	var (
+		raw []byte
+		err error
+	)
+	if r.backend != nil {
+		raw, err = r.backend.Load()
+		if err != nil {
+			if os.IsNotExist(err) {
+				return nil
+			}
+			return err
 		}
-		return err
+	} else {
+		raw, err = os.ReadFile(r.path)
+		if err != nil {
+			if os.IsNotExist(err) {
+				return nil
+			}
+			return err
+		}
 	}
+	if len(raw) == 0 {
+		return nil
+	}
+	return r.applySnapshotBytes(raw)
+}
+
+func (r *Recorder) applySnapshotBytes(raw []byte) error {
 	var f file
 	if err := json.Unmarshal(raw, &f); err != nil {
 		return err
@@ -302,12 +340,16 @@ func (r *Recorder) load() error {
 		b := f.Buckets[i]
 		r.buckets[b.Scope+"|"+b.Realm+"|"+b.UID+"|"+b.Model+"|"+b.Rate] = &b
 	}
-	log.Printf("[usage] 已恢复 %d 个用量桶（%s）", len(r.buckets), r.path)
+	label := r.path
+	if r.backend != nil {
+		label = "sqlite"
+	}
+	log.Printf("[usage] 已恢复 %d 个用量桶（%s）", len(r.buckets), label)
 	return nil
 }
 
 func (r *Recorder) flush(force bool) {
-	if r == nil || r.path == "" {
+	if r == nil || (r.path == "" && r.backend == nil) {
 		return
 	}
 	r.mu.Lock()
@@ -325,6 +367,12 @@ func (r *Recorder) flush(force bool) {
 	raw, err := json.Marshal(snap)
 	if err != nil {
 		log.Printf("[usage] 序列化失败: %v", err)
+		return
+	}
+	if r.backend != nil {
+		if err := r.backend.Save(raw); err != nil {
+			log.Printf("[usage] 写后端失败: %v", err)
+		}
 		return
 	}
 	if err := os.MkdirAll(filepath.Dir(r.path), 0o755); err != nil {
@@ -785,6 +833,9 @@ func (r *Recorder) Describe() string {
 	r.mu.Lock()
 	n := len(r.buckets)
 	r.mu.Unlock()
+	if r.backend != nil {
+		return fmt.Sprintf("%d buckets (sqlite)", n)
+	}
 	var sz int64
 	if r.path != "" {
 		if fi, err := os.Stat(r.path); err == nil {

@@ -53,6 +53,18 @@ type Config struct {
 	MaxBytes      int64
 	FileMaxBytes  int64
 	QueueSize     int
+	// Backend 非空时替代本地 JSONL 文件归档（例如 SQLite 后端）。
+	// 内存指标（Completed / Recent 等）不受 Backend 影响，始终由 Recorder 内存维护。
+	Backend ArchiveBackend
+}
+
+// ArchiveBackend 请求元数据归档后端的抽象（SQLite 或自定义存储实现）。
+// Enqueue 约定为非阻塞投递（满时计 dropped_writes）；Close 负责排空已投递事件。
+type ArchiveBackend interface {
+	Enqueue(e Event)
+	Read(limit int, f Filter) ([]Event, error)
+	Stats() ArchiveStats
+	Close()
 }
 
 // Event 是一条脱敏请求记录。Account 只保存“昵称(uid8)”标签，不保存完整 UID。
@@ -80,10 +92,10 @@ type Event struct {
 	HasCredit        bool      `json:"credit_known"`
 	// CacheHitTokens / CacheMissTokens 上游前缀缓存命中/未命中 token（issue #92）。
 	// 上游未回该维度时两者皆零值省略；hit=0 + miss>0 即整段未命中。
-	CacheHitTokens  int64 `json:"cache_hit_tokens,omitempty"`
-	CacheMissTokens int64 `json:"cache_miss_tokens,omitempty"`
-	ClientIP         string    `json:"client_ip,omitempty"`
-	UserAgent        string    `json:"user_agent,omitempty"`
+	CacheHitTokens  int64  `json:"cache_hit_tokens,omitempty"`
+	CacheMissTokens int64  `json:"cache_miss_tokens,omitempty"`
+	ClientIP        string `json:"client_ip,omitempty"`
+	UserAgent       string `json:"user_agent,omitempty"`
 }
 
 // Filter 用于从归档中筛选最近记录。字符串字段一律「包含」匹配（大小写不敏感），
@@ -107,6 +119,8 @@ type ArchiveStats struct {
 	Bytes         int64  `json:"bytes"`
 	DroppedWrites uint64 `json:"dropped_writes"`
 	LastError     string `json:"last_error,omitempty"`
+	// Backend 标识底层存储："sqlite" 或空（空 = 本地 JSONL 文件）。
+	Backend string `json:"backend,omitempty"`
 }
 
 // Snapshot 一次面板读取的完整指标快照。
@@ -134,6 +148,7 @@ type Recorder struct {
 	durationSum int64
 	recent      []Event
 	archive     *archiveWriter
+	backend     ArchiveBackend
 }
 
 // New 创建记录器；Dir 为空或 Enabled=false 时只启用内存指标。
@@ -145,6 +160,10 @@ func New(cfg Config) *Recorder {
 		cfg.QueueSize = defaultQueue
 	}
 	r := &Recorder{started: time.Now(), recent: make([]Event, 0, recentLimit)}
+	if cfg.Backend != nil {
+		r.backend = cfg.Backend
+		return r
+	}
 	r.archive = newArchiveWriter(cfg)
 	return r
 }
@@ -191,7 +210,9 @@ func (r *Recorder) Record(e Event) {
 		r.recent = r.recent[:recentLimit]
 	}
 	r.mu.Unlock()
-	if r.archive != nil {
+	if r.backend != nil {
+		r.backend.Enqueue(e)
+	} else if r.archive != nil {
 		r.archive.enqueue(e)
 	}
 }
@@ -216,7 +237,9 @@ func (r *Recorder) Snapshot() Snapshot {
 		s.AvgDurationMs = float64(r.durationSum) / float64(r.completed)
 	}
 	r.mu.Unlock()
-	if r.archive != nil {
+	if r.backend != nil {
+		s.Archive = r.backend.Stats()
+	} else if r.archive != nil {
 		s.Archive = r.archive.stats()
 	}
 	return s
@@ -224,7 +247,13 @@ func (r *Recorder) Snapshot() Snapshot {
 
 // ReadArchive 返回最近的归档事件（按时间倒序）。limit<=0 时回落 200，最大 1000。
 func (r *Recorder) ReadArchive(limit int, filter Filter) ([]Event, error) {
-	if r == nil || r.archive == nil {
+	if r == nil {
+		return nil, nil
+	}
+	if r.backend != nil {
+		return r.backend.Read(limit, filter)
+	}
+	if r.archive == nil {
 		return nil, nil
 	}
 	return r.archive.read(limit, filter)
@@ -232,10 +261,16 @@ func (r *Recorder) ReadArchive(limit int, filter Filter) ([]Event, error) {
 
 // Close 刷盘并停止后台归档。
 func (r *Recorder) Close() {
-	if r == nil || r.archive == nil {
+	if r == nil {
 		return
 	}
-	r.archive.close()
+	if r.backend != nil {
+		r.backend.Close()
+		return
+	}
+	if r.archive != nil {
+		r.archive.close()
+	}
 }
 
 func round1(v float64) float64 {
