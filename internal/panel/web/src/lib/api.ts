@@ -19,7 +19,8 @@ async function request<T>(path: string, init: RequestInit, credential = key): Pr
   const headers = new Headers()
   if (credential) headers.set('Authorization', `Bearer ${credential}`)
   if (typeof init.body === 'string') headers.set('Content-Type', 'application/json')
-  const response = await fetch(`/panel/api/${path}`, { ...init, headers, cache: 'no-store', redirect: 'error' })
+  const endpoint=path==='/v1/generation/models'?path:`/panel/api/${path}`
+  const response = await fetch(endpoint, { ...init, headers, cache: 'no-store', redirect: 'error' })
   if (response.status === 401) {
     // Ignore late responses from before a successful key rotation.
     if (credential === key) useLocked.setState(true)
@@ -27,7 +28,7 @@ async function request<T>(path: string, init: RequestInit, credential = key): Pr
   }
   if (!response.ok) {
     const result = await response.json().catch(() => null)
-    throw new APIError(response.status, result?.error || `请求失败 (HTTP ${response.status})`)
+    throw new APIError(response.status, result?.error?.message || result?.error || `请求失败 (HTTP ${response.status})`)
   }
   return response.json()
 }

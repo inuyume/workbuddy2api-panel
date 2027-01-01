@@ -415,6 +415,9 @@ func mergeEffortDefaults(primary, secondary map[string]string) map[string]string
 
 // globalModelsOnce 单端点探测。2xx + 解析出非空名单 → (names, infos, nil)；否则 (nil, nil, err)。
 func (c *Client) globalModelsOnce(a *auth.Auth, path string) ([]string, []ModelInfo, error) {
+	if a.Retired() {
+		return nil, nil, retiredError()
+	}
 	url := c.chatBase(a) + path // 按 realm 切 base：global 账号 → global base
 	req, err := http.NewRequest(http.MethodGet, url, nil)
 	if err != nil {
@@ -434,6 +437,9 @@ func (c *Client) globalModelsOnce(a *auth.Auth, path string) ([]string, []ModelI
 		return nil, nil, fmt.Errorf("read body: %w", err)
 	}
 	if resp.StatusCode != http.StatusOK {
+		if c.sessionRejected(a, resp, raw) {
+			return nil, nil, retiredError()
+		}
 		return nil, nil, fmt.Errorf("global models status %d: %s", resp.StatusCode, truncate(string(raw), 120))
 	}
 	names, infos, _, _, err := parseGlobalModelNames(raw)

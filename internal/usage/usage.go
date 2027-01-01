@@ -49,25 +49,26 @@ const fileVersion = 4
 // bucket 一个 (时间片, realm, uid, model, rate) 的累计量。
 // JSON 字段名刻意取短，因为桶数量会随时间增长。
 type bucket struct {
-	Scope string  `json:"s"`            // "h:2006-01-02T15" 或 "d:2006-01-02"
-	Realm string  `json:"r"`            // cn / global
-	UID   string  `json:"u"`            // 账号 uid
-	Model string  `json:"m"`            // 上游裸模型名
-	Rate  string  `json:"x,omitempty"`  // 请求时生效积分倍率（规范化数值；旧桶为空）
-	Req   int64   `json:"q"`            // 请求数（含失败）
-	Err   int64   `json:"e"`            // 失败数
-	PT    int64   `json:"p"`            // prompt tokens
-	CT    int64   `json:"c"`            // completion tokens
-	TT    int64   `json:"t"`            // total tokens（上游给什么用什么的合计）
-	LatMs int64   `json:"l"`            // 延迟累计（ms）
-	LatN  int64   `json:"ln"`           // 延迟样本数
-	TPS   float64 `json:"v"`            // 吐字速率累计
-	TPSN  int64   `json:"vn"`           // 速率样本数
-	CR    float64 `json:"cr,omitempty"` // usage.credit 累计（仅明确存在的观测）
-	CRN   int64   `json:"cn,omitempty"` // usage.credit 样本数（区分缺字段与真实 0）
-	CRT   int64   `json:"ct,omitempty"` // 同时具备 credit 与 token 的 Token 合计
-	CH    int64   `json:"ch,omitempty"` // 前缀缓存命中 token 累计（上游回该维度才累计）
-	CM    int64   `json:"cm,omitempty"` // 前缀缓存未命中 token 累计
+	Scope    string  `json:"s"`            // "h:2006-01-02T15" 或 "d:2006-01-02"
+	Realm    string  `json:"r"`            // cn / global
+	UID      string  `json:"u"`            // 账号 uid
+	Model    string  `json:"m"`            // 上游裸模型名
+	Rate     string  `json:"x,omitempty"`  // 请求时生效积分倍率（规范化数值；旧桶为空）
+	Req      int64   `json:"q"`            // 请求数（含失败）
+	Err      int64   `json:"e"`            // 失败数
+	PT       int64   `json:"p"`            // prompt tokens
+	CT       int64   `json:"c"`            // completion tokens
+	TT       int64   `json:"t"`            // total tokens（上游给什么用什么的合计）
+	LatMs    int64   `json:"l"`            // 延迟累计（ms）
+	LatN     int64   `json:"ln"`           // 延迟样本数
+	TPS      float64 `json:"v"`            // 吐字速率累计
+	TPSN     int64   `json:"vn"`           // 速率样本数
+	CR       float64 `json:"cr,omitempty"` // usage.credit 累计（仅明确存在的观测）
+	CRN      int64   `json:"cn,omitempty"` // usage.credit 样本数（区分缺字段与真实 0）
+	Unpriced float64 `json:"cu,omitempty"` // 仅按次/张/秒计费的积分，不参与每百万 token 单价
+	CRT      int64   `json:"ct,omitempty"` // 同时具备 credit 与 token 的 Token 合计
+	CH       int64   `json:"ch,omitempty"` // 前缀缓存命中 token 累计（上游回该维度才累计）
+	CM       int64   `json:"cm,omitempty"` // 前缀缓存未命中 token 累计
 }
 
 // file 落盘结构。
@@ -221,10 +222,20 @@ func (r *Recorder) Add(now time.Time, realm, uid, model string, d Delta, ok bool
 		b.CRN++
 		// 比例只使用同一次请求同时具备 credit 与 token 的样本，避免把
 		// 仅 token 的旧记录或仅 credit 的观测混进分母。
-		if d.HasTotal {
-			b.CRT += d.TotalTokens
-		} else if d.HasPromptTokens || d.HasCompletion {
-			b.CRT += d.PromptTokens + d.CompletionTokens
+		matched := d.TotalTokens
+		if !d.HasTotal {
+			matched = 0
+			if d.HasPromptTokens {
+				matched += d.PromptTokens
+			}
+			if d.HasCompletion {
+				matched += d.CompletionTokens
+			}
+		}
+		if matched > 0 {
+			b.CRT += matched
+		} else {
+			b.Unpriced += d.Credit
 		}
 	}
 	if d.HasCacheTokens {
@@ -289,6 +300,7 @@ func (r *Recorder) Rollup(now time.Time) {
 			dst.TPSN += src.TPSN
 			dst.CR += src.CR
 			dst.CRN += src.CRN
+			dst.Unpriced += src.Unpriced
 			dst.CRT += src.CRT
 			dst.CH += src.CH
 			dst.CM += src.CM
@@ -416,6 +428,7 @@ type Agg struct {
 // 正确加权（不能对每桶的均值再取平均），所以样本数留在这里。
 type aggAcc struct {
 	Agg
+	priced     float64
 	latSum     int64
 	latSamples int64
 	tpsSum     float64
@@ -429,6 +442,7 @@ func (g *aggAcc) add(b *bucket) {
 	g.CompletionTok += b.CT
 	g.TotalTokens += b.TT
 	g.Credits += b.CR
+	g.priced += b.CR - b.Unpriced
 	g.CreditSamples += b.CRN
 	g.CreditTokens += b.CRT
 	g.CacheHitTokens += b.CH
@@ -448,7 +462,7 @@ func (g *aggAcc) finish() Agg {
 		a.AvgTPS = g.tpsSum / float64(g.tpsSamples)
 	}
 	if g.CreditTokens > 0 {
-		a.CreditsPer1MTokens = g.Credits / float64(g.CreditTokens) * 1_000_000
+		a.CreditsPer1MTokens = g.priced / float64(g.CreditTokens) * 1_000_000
 	}
 	if total := g.CacheHitTokens + g.CacheMissTokens; total > 0 {
 		a.CacheHitRate = float64(g.CacheHitTokens) / float64(total) * 100
@@ -490,11 +504,13 @@ type CreditAgg struct {
 
 type creditAcc struct {
 	CreditAgg
+	priced float64
 }
 
 func (a *creditAcc) add(b *bucket) {
 	a.Requests += b.Req
 	a.Credits += b.CR
+	a.priced += b.CR - b.Unpriced
 	a.CreditSamples += b.CRN
 	a.CreditTokens += b.CRT
 	a.CacheHitTokens += b.CH
@@ -504,7 +520,7 @@ func (a *creditAcc) add(b *bucket) {
 func (a *creditAcc) finish() CreditAgg {
 	out := a.CreditAgg
 	if a.CreditTokens > 0 {
-		out.CreditsPer1MTokens = a.Credits / float64(a.CreditTokens) * 1_000_000
+		out.CreditsPer1MTokens = a.priced / float64(a.CreditTokens) * 1_000_000
 	}
 	if total := a.CacheHitTokens + a.CacheMissTokens; total > 0 {
 		out.CacheHitRate = float64(a.CacheHitTokens) / float64(total) * 100

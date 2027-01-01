@@ -5,7 +5,7 @@
 <h1 align="center">WorkBuddy2API Panel</h1>
 
 <p align="center">
-  <b>把腾讯 CodeBuddy / WorkBuddy 账号变成 OpenAI 兼容 API 的多账号网关 · 附 React 管理面板</b><br>
+  <b>CodeBuddy / WorkBuddy 多账号网关 · Chat Completions、Responses、Messages 与 MCP · 附 React 管理面板</b><br>
   React 19 面板 · OAuth 浏览器登录 · 国内/国际双域账号池 · 熔断与冷却 · 会话粘性 · 定时签到/保活/旅行/成长任务 · <b>SQLite 持久化</b> · 流式 / 非流式
 </p>
 
@@ -23,7 +23,7 @@
 
 - **项目渊源**：
   - 原始项目为 `Sliverkiss/workbuddy2api`（已删库）。
-  - 直接上游为 [`linguo2625469/workbuddy2api-panel`](https://github.com/linguo2625469/workbuddy2api-panel)，该仓库于 **2026-10-21** 声明停止维护（原版最后一个提交 `73a7560`，面板版本 `1.13.0-panel`；本分支当前版本为 `1.14.0-panel`）。停更原因（上游收紧非官方客户端反代、作者精力有限、非法转卖泛滥）其声明依然适用于整个行业现状，请自行评估账号风控风险。
+  - 直接上游为 [`linguo2625469/workbuddy2api-panel`](https://github.com/linguo2625469/workbuddy2api-panel)，该仓库于 **2026-10-21** 声明停止维护（原版最后一个提交 `73a7560`，面板版本 `1.13.0-panel`；本分支当前版本为 `1.15.0-panel`）。停更原因（上游收紧非官方客户端反代、作者精力有限、非法转卖泛滥）其声明依然适用于整个行业现状，请自行评估账号风控风险。
   - 当前仓库 [`inuyume/workbuddy2api-panel`](https://github.com/inuyume/workbuddy2api-panel) 是在 `linguo2625469` 停更基线之上继续独立演进的个人维护分支。
 - **维护方式披露**：本仓库近期代码修改、测试与文档更新由 AI 编码助手辅助完成，合并与发布由仓库所有者决定。
 - **许可证**：保持 **MIT License**（详见文末）。
@@ -38,7 +38,9 @@
 | 阶段 1：Bug 修复 | ✅ 已完成 | 修复提示词与 `global.enabled` 在线配置「假热生效」；`unapproved channel` 误判内容审核导致全局 system 替换；`{"code":11-128,...}` 非标准 JSON 与 11-128 形态变体漏判；提示词降级全局串扰（改为按 system 指纹分桶）；「保存任何配置都提示一堆需重启字段」（改为新旧差分）；入口 HTML 增加 `Cache-Control: no-cache` 防升级白屏；新增 `prompt.text` 内联提示词与 `GET /panel/api/prompt`。 |
 | 阶段 2：清理残留 | ✅ 已完成 | 删除不再参与编译的旧版 `app.js` / `index.html` / `mobile.js` / `mobile.css`（其中旧 `app.js` 还带有社区多个二开都在修的 `rateLimitMeta` 未声明 `detail` 导致账号池整表空白 bug）。 |
 | 阶段 3：SQLite 切换 | ✅ 已完成 | 引入纯 Go 驱动 `modernc.org/sqlite`（`CGO_ENABLED=0` 跨平台单文件编译不变）。账号池运行态、用量聚合桶、积分变动流水、请求元数据日志、定时任务执行历史统一存入 **SQLite（`data/workbuddy.db`）**；首次启动自动导入旧 JSON/JSONL 文件并备份为 `.migrated-bak`。`config.json` 与 `auths/*.json` 保持文件存储。 |
-| 后续规划（尚未实现） | 🚧 未开始 | Anthropic `/v1/messages` 与 OpenAI `/v1/responses` 对话端点、媒体生成与 MCP 端点等**当前尚未加入**，请勿按其他分支文档直接请求这些路径（当前 `/v1/messages` 返回 404；Anthropic 形态的搜索端点路径是 `/v1/search/messages`）。 |
+| 阶段 4：对话协议 | 已实现 | 增加 Anthropic Messages、OpenAI Responses、Token 本地估算、模型别名、函数调用与托管搜索，共用账号调度、用量统计和错误处理。 |
+| 阶段 5：联网与媒体 | 已实现 | 搜索、网页读取、图片生成与编辑、异步视频任务、生成模型目录和无状态 MCP 工具接口。视频任务归属和回执写入 SQLite。 |
+| 阶段 6：运维与面板 | 已实现 | 首页双色积分条、按账号查看临期余额、明细表对齐和移动端排序、单账号保活、撤销授权停用、刷新写回保护、后台任务并发控制和日志隐私设置。 |
 
 ## 使用声明（必读）
 
@@ -60,11 +62,11 @@
 
 ## 项目简介
 
-WorkBuddy2API 是一个自托管的 **OpenAI 兼容反向代理网关**，将腾讯 CodeBuddy / WorkBuddy（国内 `copilot.tencent.com` / `codebuddy.cn`、国际 `workbuddy.ai`）账号包装为统一的 `/v1/chat/completions` 服务。
+WorkBuddy2API 是一个自托管的多账号网关，接入腾讯 CodeBuddy / WorkBuddy（国内 `copilot.tencent.com` / `codebuddy.cn`、国际 `workbuddy.ai`）。
 
 - 官方不对外提供 OpenAI 形态的开放 API。本项目通过 **OAuth 设备授权**（面板「添加账号」或 `login.sh`）获取本人账号凭证，在网关侧完成 token 自动刷新、多账号池调度、故障切换与流量治理；
 - 面向**个人多账号**场景：多号共享、单号故障自动换号、冷却 / 熔断防止雪崩、会话粘性保证多轮上下文不跳号；
-- 对客户端暴露标准 OpenAI 接口，支持 Cherry Studio、Chatbox、Open WebUI、DSH、OpenAI SDK 等直接接入（Codex / Claude Code 如需 Responses 或 Anthropic 协议，当前可在客户端侧选用 Chat Completions 接入方式，或自行前置协议转换）。
+- 客户端可按需选择 OpenAI Chat Completions、OpenAI Responses 或 Anthropic Messages 对话格式。协议转换在网关内完成，实际可用模型、工具和计费以授权账号的上游能力为准。
 
 ## 核心能力
 
@@ -78,7 +80,8 @@ WorkBuddy2API 是一个自托管的 **OpenAI 兼容反向代理网关**，将腾
 | ⚡ **流式 + 非流式** | 出站强制 `stream:true`；SSE 按 OpenAI 规范白名单重建；非流式由本地聚合为单响应 |
 | 🧠 **推理模型兼容** | DeepSeek 思维链注入、`reasoning_content` 多轮回填、`reasoning_effort` 档位按上游目录自动降级 |
 | 🛠️ **原生工具调用标记还原** | 上游未返回结构化 `tool_calls` 而把原生 DSML 标记文本吐进正文时，流式与非流式均可识别并还原为 `tool_calls` |
-| 🔍 **联网搜索** | `POST /v1/search/messages` 把上游 `/agenttool/v1/search` 封装为 Anthropic Messages 搜索形态（含 `web_search_tool_result` 与 citations），复用选号、租约与冷却 |
+| 🔍 **联网与工具** | Messages / Responses 托管搜索；`/v1/search`、`/v1/fetch` 和独立搜索 provider `/v1/search/messages`；`/mcp` 提供 7 个工具 |
+| **媒体生成** | 图片生成、图片编辑和视频异步提交/查询；「模型与档位」按对话、图片、视频分别列出模型 ID |
 | 💬 **提示词体系 + 指纹脱敏** | `passthrough`（默认）/ `append` / `custom` 三模式，支持 `prompt.text` 内联编辑并热生效；误报降级按 system 指纹分桶隔离；请求体指纹黑名单清洗可开关 |
 | 💾 **SQLite 统一持久化** | 纯 Go `modernc.org/sqlite`（无 CGO 依赖）；池运行态、用量桶、积分流水、请求日志与任务执行记录全部入库；支持旧 JSON/JSONL 自动一次性迁移与 `.migrated-bak` 备份 |
 | 🖥️ **Web 管理面板** | React 19 + Vite + shadcn(Base UI) 内嵌单页（`go:embed`），明暗主题、手机端适配、账号池运维、用量与积分分析、模型档位查询、在线热配置、运行日志与任务中心 |
@@ -139,11 +142,12 @@ WorkBuddy2API 是一个自托管的 **OpenAI 兼容反向代理网关**，将腾
 
 ```mermaid
 flowchart LR
-    Client["客户端 / SDK<br/>OpenAI 兼容请求"] --> H
+    Client["客户端 / SDK<br/>Chat · Responses · Messages · MCP"] --> H
 
     subgraph GWI["WorkBuddy2API 网关（默认 :7863）"]
         H["HTTP Handler<br/>鉴权 · 提示词改写 · 粘性 · 轮转重试"] --> P
         H --> LOG["reqlog / usage"]
+        H --> MEDIA["联网 / 媒体工具"] --> P
         T["定时调度 Scheduler<br/>签到 / 活跃 / 旅行 / 保活 / 夜猫子 / 成长 / 清扫"] --> P
         T --> TR["task_runs 异步队列"]
         P["账号池 Pool<br/>分域策略 · 成本分层 · 熔断冷却 · 在途租约"] --> U
@@ -161,6 +165,7 @@ flowchart LR
     H --> CFG
     P --> DB
     LOG --> DB
+    MEDIA -->|视频任务| DB
     TR --> DB
     U -->|"chat/completions (SSE)"| CB
     U -->|"billing / auth / growth / report"| CB
@@ -221,7 +226,7 @@ CGO_ENABLED=0 go build -trimpath -ldflags="-s -w" -o wb2api ./cmd/server
 直接运行：
 
 ```bash
-# Linux/macOS（当前目录没有 config.json 时会自动生成一份含随机 api_key 的推荐配置并打印日志）
+# Linux/macOS（首次运行自动生成 config.json，从文件读取随机 api_key）
 ./wb2api -config config.json
 ```
 
@@ -233,10 +238,11 @@ CGO_ENABLED=0 go build -trimpath -ldflags="-s -w" -o wb2api ./cmd/server
 程序会在 `config.json` 同目录生成 `auths/`（账号凭证）和 `data/`（含 SQLite 库 `workbuddy.db`），保持这三个位置可写即可整体拷贝迁移。跨平台交叉编译示例：
 
 ```bash
-# Linux x64 / arm64 / Windows x64 / macOS Apple Silicon
+# Linux x64 / arm64、Windows x64、macOS Intel / Apple Silicon
 CGO_ENABLED=0 GOOS=linux   GOARCH=amd64 go build -trimpath -ldflags="-s -w" -o wb2api-linux-amd64 ./cmd/server
 CGO_ENABLED=0 GOOS=linux   GOARCH=arm64 go build -trimpath -ldflags="-s -w" -o wb2api-linux-arm64 ./cmd/server
 CGO_ENABLED=0 GOOS=windows GOARCH=amd64 go build -trimpath -ldflags="-s -w" -o wb2api.exe ./cmd/server
+CGO_ENABLED=0 GOOS=darwin  GOARCH=amd64 go build -trimpath -ldflags="-s -w" -o wb2api-darwin-amd64 ./cmd/server
 CGO_ENABLED=0 GOOS=darwin  GOARCH=arm64 go build -trimpath -ldflags="-s -w" -o wb2api-darwin-arm64 ./cmd/server
 ```
 
@@ -322,13 +328,16 @@ curl -s http://localhost:7863/v1/search/messages \
     └── request-logs/                  # 首次迁移后目录保留，内部为 requests-*.jsonl.migrated-bak
 ```
 
-### 数据库 Schema（`PRAGMA user_version = 1`）
+### 数据库 Schema（`PRAGMA user_version = 2`）
+
+从 `1.14.0-panel` 升级时，沿用现有 `data/workbuddy.db` 即可。首次启动自动在事务中补建视频任务表及索引，保留原有用量、积分、请求日志和旧文件迁移标记。无需手动执行 SQL。
 
 | 表名 | 内容 | 说明 |
 |---|---|---|
 | `kv_blobs` | `namespace` 主键 + JSON `payload` + `updated_at_ms` | 三个命名空间：`pool_state`（池账号冷却/熔断/积分快照/排程游标）、`usage_buckets`（小时桶 + 日桶用量聚合）、`credit_history`（积分变动流水 + 余额基线快照） |
 | `request_logs` | 请求元数据行（`id` 自增 + 20 个指标列） | 仅存时间、请求 ID、路径、账号标签、模型、状态码、结果、耗时、token 计数、积分、缓存命中、来源 IP 与 UA；**绝不写入提示词、响应正文或任何凭证**。按 `time_ms`、`request_id`、`(outcome, time_ms)` 建索引 |
 | `task_runs` | 定时任务执行记录（`started_at_ms` / `task_type` / `uid` / `status` / `detail`） | 由调度器非阻塞队列异步写入签到、活跃上报、Token 保活的逐账号执行结果，供运维回溯 |
+| `media_tasks` | 视频 `task_id`、提交账号 UID、带地区的模型、状态、回执、更新时间 | 只保留查询所需字段、计费数据与结果 URL；不写入输入图片、原始提示词或账号凭证。下载 URL 可能带临时签名 |
 | `storage_meta` | `key` / `value` 元数据键值 | 记录一次性迁移标记（如 `legacy_files_migrated_v1`）等元信息 |
 
 ### 性能与一致性设计
@@ -385,7 +394,7 @@ curl -s http://localhost:7863/v1/search/messages \
 | `panel.package_detail_limit` | `5` | **是**（新请求） | 积分构成页每账号默认展示的最近到期包数 |
 | `logging.request_archive_enabled` | `true` | 否（需重启） | 是否把请求元数据写入 SQLite `request_logs` 表（关掉仍保留内存中最近 100 条指标） |
 | `logging.request_retention_days` | `7` | 否（需重启） | 请求日志保留天数，后台定期删除超期记录 |
-| `logging.request_archive_max_mb` | `100` | 否（需重启） | 请求日志大小上限（MiB），估算超限时按最旧 10% 循环清理 |
+| `logging.request_archive_max_mb` | `100` | 否（需重启） | 请求日志容量预算（MiB），按日志行估算，超限先删最旧记录；其他表不占用此预算 |
 | `logging.request_client_info` | `true` | **是** | 是否在请求日志和 stdout 流水行中记录调用来源（客户端 IP 与 User-Agent） |
 | `global.enabled` | `true` | **是** | 国际版（`global` 域）总开关（逃生门）。设 `false` 后 global 账号在 `Realm()` 层被锁为 `cn` 域、模型列表不列 `global:` 模型。面板热改立即同步三道闸 |
 | `global.chat_base` / `global.billing_base` | 空 | 否（需重启） | 国际版上游 base 覆盖；空回落默认 `https://www.workbuddy.ai` |
@@ -400,7 +409,7 @@ curl -s http://localhost:7863/v1/search/messages \
 | `schedule.growth_enabled` / `growth_hours` | `true` / `[1]` | **是** | 每日成长任务队列自动扫描+执行开关与时点 |
 | `schedule.task_sweep_enabled` / `task_sweep_minutes` | `true` / `15` | **是** | 「已达标未领」任务奖励自动补领清扫间隔（分钟） |
 | `schedule.balance_refresh_enabled` / `balance_refresh_minutes` | `true` / `5` | **是** | 后台周期查询余额并更新池积分开关与间隔（分钟）。注意只查余额不刷新 token |
-| `schedule.include_disabled_in_tasks` | `false` | **是** | 让签到/活跃/保活/余额刷新覆盖已禁用账号（只保号，仍不参与选号） |
+| `schedule.include_disabled_in_tasks` | `false` | **是** | 让签到/活跃/保活/余额刷新覆盖已禁用账号（只保号，仍不参与选号）；已明确撤销授权的账号始终跳过 |
 | `upstream.timeout_seconds` | `120` | 否（需重启） | 短 RPC（token 刷新 / 签到 / 余额 / 模型列表）总超时（秒） |
 | `upstream.header_timeout_seconds` | 回落 `timeout_seconds`（120） | 否（需重启） | 聊天 SSE 首字节前（响应头）超时（秒） |
 | `upstream.idle_timeout_seconds` | `300` | 否（需重启） | 聊天 SSE 流中无数据空闲超时（秒），活跃吐字续命不掐 |
@@ -411,6 +420,7 @@ curl -s http://localhost:7863/v1/search/messages \
 | `upstream.passthrough_ip` | `false` | 否（需重启） | 是否把客户端 IP 透传给上游（缺省 false 防隐私泄露） |
 | `features.sanitize_blacklist_fingerprints` | `true` | **是** | 出站请求体黑名单指纹清洗（改写常见 CLI 身份模板串） |
 | `models.hidden` | `[]` | **是** | 模型黑名单：`"foo"` 藏两域，`"cn:foo"` / `"global:foo"` 只藏指定域；同时影响 `/v1/models` 展示与点名调用（点名 400） |
+| `models.aliases` | `{}` | **是** | 对话模型映射，精确名优先，其次匹配最长的末尾 `*` 通配前缀。仅替换一次；显式 `cn:` / `global:` 请求直达指定模型。提交该字段时整体替换，`{}` 清空规则 |
 | `prompt.mode` | `passthrough` | **是** | `passthrough`（透传客户端 system）/ `append`（追加网关提示词）/ `custom`（替换为网关提示词）。面板在线保存立即生效 |
 | `prompt.file` | 空 | **是** | 提示词文件路径（`prompt.text` 为空时读取）；`custom`/`append` 下文件不可读会拒绝保存（保存报错，不破坏线上） |
 | `prompt.text` | 空 | **是** | 提示词内联正文；**优先级最高**（`prompt.text` > `prompt.file` > 内置默认），非空即持久化到 `config.json` 并立即生效 |
@@ -555,9 +565,10 @@ DeepSeek 系上游模型原生工具调用语法是带全角竖线 `｜｜` 分�
 | 夜猫子补足 | `23` 整点 | 先查 `black_cat` 任务进度，未达标才在 23:00–08:00 窗口发 glm-5.2 短对话（每天累计进度达标后跳过后续）；**跳过「暂停选号」账号** |
 | 成长任务队列 | `01` 整点 | 调用与面板「任务中心」相同的 `RunGrowthQueueOnce`：扫描全账号待办并串行执行+自动领奖 |
 | 任务补领清扫 | 每 `15` 分钟 | 把「已达标未领取」的成长任务奖励补领掉（只调领奖，不重跑行为链路） |
-| 余额后台刷新 | 每 `5` 分钟 | 并发查询非禁用账号余额并更新池内积分（不做签到不刷 token），让面板积分保持新鲜 |
+| 余额后台刷新 | 每 `5` 分钟 | 每轮至多并发查询 4 个账号，重叠的全量刷新共用同一结果；失败账号保留上一次余额。后台定时器与清扫均可从关闭状态在线启用 |
 
 - **禁用（`disabled`）与暂停（`paused`）的区别**：
+  - **需重新登录**：上游明确返回 401 撤销授权时，立即停用该凭证，停止后续保活和任务。请在账号池点「重新登录」并授权同一账号；旧凭证不能直接解冻。
   - **禁用**：退出选号；默认也跳过签到/活跃/保活/余额刷新（除非打开 `include_disabled_in_tasks`）；需面板「解冻/复活」或重新登录恢复。
   - **暂停选号**：只是退出选号（面板账号行按钮），**照常签到、活跃、保活、余额刷新、旅行、连登和成长任务**（只有「夜猫子」跳过暂停号，因为它全是模型对话）。适合「多号同 IP 只让一个号接对话流量，其他号纯挂机养积分」的用法，暂停状态跨重启保留。
 
@@ -573,15 +584,69 @@ DeepSeek 系上游模型原生工具调用语法是带全角竖线 `｜｜` 分�
 | 方法 / 路径 | 鉴权 | 说明 |
 |---|---|---|
 | `POST /v1/chat/completions` | Bearer（`api_key` 非空时） | OpenAI 兼容对话补全；支持流式与非流式、`tools` / `tool_choice`、`image_url`、`reasoning_effort`、`conversation_id` 透传/会话粘性；请求体大小不设网关上限 |
-| `GET /v1/models` | Bearer | 模型列表：动态拉取上游目录并缓存（成功缓存 1h，失败 5min 负缓存），条目附 `cn:` / `global:` 前缀、上下文长度、最大输出、思考档位、积分倍率等上游字段；受 `models.hidden` 与 `global.enabled` 过滤 |
+| `GET /v1/models` | Bearer | 对话目录与可见目标的精确别名；含上下文长度、最大输出、思考档位、积分倍率等上游字段，受 `models.hidden` 与 `global.enabled` 过滤 |
+| `POST /v1/messages` | Bearer 或 `x-api-key` | Anthropic Messages 对话，支持 `system`、文本和图片块、`tool_use` / `tool_result`、思考内容、托管搜索、流式输出 |
+| `POST /v1/messages/count_tokens` | 同上 | 本地估算 `input_tokens`，返回 `X-Token-Count-Estimated: true`；不访问上游，不扣费 |
+| `POST /v1/responses` | 同上 | 无状态 Responses 对话，支持 `instructions`、字符串或消息数组 `input`、函数调用及结果、推理摘要、托管搜索与图片生成 |
+| `POST /v1/search` · `POST /v1/fetch` | 同上 | 直接联网搜索 `{"query":"Go 1.22","max_results":5}` 或读取网页 `{"url":"https://go.dev/"}`。搜索条数默认 5、最多 10 |
+| `GET /v1/generation/models` | 同上 | 可用的图片与视频模型，`kind` 为 `image` 或 `video`，`tags` 表示支持的生成方式 |
+| `POST /v1/images/generations` · `POST /v1/images/edits` | 同上 | 图片生成 / 编辑，支持 URL 和 `b64_json` 输出 |
+| `POST /v1/videos` · `POST /v1/videos/generations` | 同上 | 提交视频任务，返回 `id`、`task_id`、`status`；默认立即返回，可设置 `wait_seconds` |
+| `GET /v1/videos/{id}` · `POST /v1/videos/tasks` | 同上 | 按 ID 查询任务，POST 使用 `{"task_id":"..."}`。完成后从 `data[].url` 取得下载链接 |
+| `POST /mcp` | 同上 | 无状态 Streamable HTTP，JSON-RPC 2.0；支持 `initialize`、`ping`、`tools/list` 和 `tools/call` |
 | `POST /v1/search/messages` | Bearer | Anthropic Messages 形态的**纯搜索**端点（包装上游 `/agenttool/v1/search`）。搜索 baseURL 填 `<网关>/v1/search` 即可被 DSH 等按 `${baseURL}/messages` 调用的客户端直接使用。**注意它不是模型对话端点，不占 `/v1/messages`** |
 | `GET /status` | Bearer | 账号池状态汇总 + 每账号明细（积分、到期批次、冷却、熔断、在途、粘性、`disabled_reason`）+ 按「域+模型」聚合的 `model_locks` 锁池视图 |
 | `GET /healthz` | 无鉴权 | 探活：存在可服务且未占满账号返回 `200`，否则 `503`；响应带 `service: "workbuddy2api"` 与 `realm_servable`（cn/global 各自可服务状态），同时带 `X-Service: workbuddy2api` 头 |
 
 **鉴权细节**：
 
-- 当 `api_key` 非空时，`/v1/*`（除 `/healthz` 外）、`/status` 与 `/panel/api/*` 均要求 `Authorization: Bearer <api_key>`；面板静态页面本身可匿名打开（HTML/JS 不含密钥），输入的密钥保存在浏览器本地存储仅用于请求头。
+- 当 `api_key` 非空时，`/v1/*` 与 `/mcp` 支持 `Authorization: Bearer <api_key>` 或 `x-api-key: <api_key>`。同时传入时以 `Authorization` 为准。`/status` 与 `/panel/api/*` 只接受 Bearer。面板静态页面可匿名打开，输入的密钥保存在浏览器本地存储，配置读取接口不回显已保存的密钥、设备令牌或 Redis 连接信息。
 - `/healthz` 恒无鉴权。负载均衡器建议用 `/healthz` 的 `service == "workbuddy2api"` 判据区分本网关与同端口残留的其他进程（避免「假成功」）；宿主强校验可用带 key 的 `/status`。
+
+#### 对话、模型映射和托管工具
+
+OpenAI 客户端的 Base URL 填 `http://localhost:7863/v1`。自动附加 `/v1/messages` 的 Anthropic 客户端填 `http://localhost:7863`。下面的示例模型可以换成「模型与档位」中的对话模型。
+
+```bash
+curl -sN http://localhost:7863/v1/messages \
+  -H 'x-api-key: your-api-key' -H 'Content-Type: application/json' \
+  -d '{"model":"cn:glm-5.2","max_tokens":1024,"stream":true,
+       "tools":[{"type":"web_search_20250305","name":"web_search","max_uses":2}],
+       "messages":[{"role":"user","content":"查找 Go 官方的版本说明，给出链接。"}]}'
+
+curl -s http://localhost:7863/v1/responses \
+  -H 'Authorization: Bearer your-api-key' -H 'Content-Type: application/json' \
+  -d '{"model":"cn:glm-5.2","input":"解释一下什么是 WAL。","max_output_tokens":512}'
+```
+
+- 「系统配置 → 模型路由」每行写一条 `别名 = 目标模型`。例如配置 `{"models":{"aliases":{"client-fast":"cn:glm-5.2","client-*":"cn:deepseek-v4.1-flash"}}}` 后，`client-fast` 命中精确规则，`client-other` 命中前缀规则。映射只选择实际的对话模型，目标仍受隐藏规则约束。用量按实际模型统计。
+- Responses 使用无状态输入：继续会话时请带上历史消息及 `function_call` / `function_call_output`，用 `call_id` 配对；不支持 `previous_response_id`、`conversation` 或异步后台对话。`count_tokens` 为估算，不能代替模型的实际 `usage`。
+- Messages 中声明 `web_search_20250305`，或 Responses 中声明 `web_search` / `web_search_preview`，模型发起调用时网关查询并将结果交还模型。域名过滤未实现，传入域名过滤条件会返回 400。普通同名自定义函数由客户端执行。
+- Responses 另支持 `{"type":"image_generation","model":"cn:图片模型ID"}`，结果位于 `output` 中 `image_generation_call.result`（Base64）。一次请求最多执行 3 轮托管工具，每轮不超过 4 次调用，合计至多生成 1 张图片。请求记录按一次入站请求汇总，各上游模型调用按实际用量记录。
+
+#### 图片、视频与 MCP
+
+先调用 `GET /v1/generation/models` 选择实际可用的 `model`。图片和视频生成会消耗账号额度，网关在提交后遇到传输错误时不会自动重复提交。
+
+```bash
+curl -s http://localhost:7863/v1/images/generations \
+  -H 'Authorization: Bearer your-api-key' -H 'Content-Type: application/json' \
+  -d '{"model":"cn:hunyuan-image-alpha","prompt":"水彩画，雨后的山谷","n":1,"response_format":"url"}'
+
+curl -s http://localhost:7863/v1/videos \
+  -H 'Authorization: Bearer your-api-key' -H 'Content-Type: application/json' \
+  -d '{"model":"cn:minimax-video-h3","prompt":"云雾缓慢掠过山谷","seconds":5,"resolution":"720p"}'
+
+curl -s http://localhost:7863/v1/videos/TASK_ID -H 'Authorization: Bearer your-api-key'
+```
+
+- 图片：要求 `prompt`，目前只支持 `n=1`，输出格式为 `url`（默认）或 `b64_json`。编辑可用 JSON `image` 字符串或数组（公开网址、Base64 data URL），也可用 multipart 的 `image` / `image[]` 文件字段；支持 1–8 张 JPEG、PNG、WebP 或 GIF，每张最多 12 MiB，工具请求体及转换后的合并图片数据各限 32 MiB。暂不支持 `mask`。网关下载图片会逐次检查解析地址与重定向，拒绝本机和内网地址。
+- 视频：支持 `negative_prompt`、首尾帧 `image_url` / `last_image_url`、`aspect_ratio`、`resolution`、`enable_audio` 和参考素材 URL 数组 `reference_images` / `reference_videos` / `reference_audios`，具体组合以模型为准。`wait_seconds` 取 0–120 秒；超时返回最近状态，用原 ID 继续查。`queued` / `in_progress` 状态按需回查原账号，`completed` / `failed` 从 SQLite 返回，不重复扣账。任务 ID 未知返回 404，原账号不再可用时返回 409。签名下载链接有上游有效期。
+- MCP 客户端选择 Streamable HTTP，地址 `http://localhost:7863/mcp`，提供与网关相同的密钥。每个 POST 一条 JSON-RPC 请求，通知返回 HTTP 202，无需 GET 长连接。工具：`web_search`、`web_fetch`、`list_generation_models`、`generate_image`、`edit_image`、`generate_video`、`get_video_task`。调用示例：
+
+```json
+{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"web_search","arguments":{"query":"Go 1.22","max_results":3}}}
+```
 
 #### `/v1/search/messages` 请求约定
 
@@ -604,8 +669,8 @@ DeepSeek 系上游模型原生工具调用语法是带全角竖线 `｜｜` 分�
 #### 流式响应保证
 
 - 出站统一强制 `stream:true`；上游 SSE 帧按 OpenAI 规范白名单重建（保留 `reasoning_content` 与 `tool_calls` 增量合并）；
-- 保证恰好一个 `data: [DONE]`（上游漏发时兜底补写）；
-- 非流式请求由本地聚合完整 SSE 为单个 `chat.completion` JSON 对象（含 `reasoning_content` 与 `tool_calls`）。
+- Chat Completions 以一个 `data: [DONE]` 结束。Messages 使用 `message_start`、内容块、`message_delta` 和 `message_stop`；Responses 使用带 `sequence_number` 的 `response.*` 事件，最终为 `response.completed` 或 `response.incomplete`。已开流的错误按相应协议发送 `error` 或 `response.failed`；
+- 非流式请求在本地聚合为对应协议的单个 JSON 对象。
 
 ### 面板接口（`/panel/api/*`，全部要求管理密钥 Bearer）
 
@@ -614,7 +679,7 @@ DeepSeek 系上游模型原生工具调用语法是带全角竖线 `｜｜` 分�
 | 总览与模型 | `GET /panel/api/overview` · `GET /panel/api/packages` · `GET /panel/api/models` · `GET /panel/api/model_probes` | 池总览指标、积分包明细、按域/能力查询的模型列表、外部探测脚本写入的实测输出上限（只读） |
 | 用量与流水 | `GET /panel/api/usage` · `POST /panel/api/usage/save` · `GET /panel/api/credit_history` | 用量聚合快照（支持 `hours` 或 `from`/`to`）· 立即将用量桶刷入 SQLite · 积分变动历史（`limit`） |
 | 日志与指标 | `GET /panel/api/logs` · `GET /panel/api/request_metrics` · `GET /panel/api/request_logs` | 内存环形日志（分任务/对话/系统频道）· 进程内请求指标与最近 100 条 · **从 SQLite `request_logs` 表查询历史请求**（支持 `limit` ≤1000、`outcome`、`account`、`model`、`client_ip`、`user_agent`、`from`、`to` 参数，服务端 SQL 下推过滤并按时间倒序） |
-| 账号运维 | `POST /panel/api/accounts/{uid}/checkin` · `balance` · `revive` · `disable` · `pause` · `resume` · `remove` | 单账号签到 / 刷余额 / 解冻复活 / 禁用 / 暂停选号 / 恢复选号 / 移除 |
+| 账号运维 | `POST /panel/api/accounts/{uid}/checkin` · `balance` · `keepalive` · `revive` · `disable` · `pause` · `resume` · `remove` | 单账号签到 / 刷余额 / 保活 / 解冻复活 / 禁用 / 暂停选号 / 恢复选号 / 移除 |
 | 批量保号 | `POST /panel/api/checkin_all` · `travel_all` · `activity_all` · `keepalive_all` · `balance_all` | 全账号手动触发对应任务 |
 | 补偿 | `GET /panel/api/compensation` · `POST /panel/api/accounts/{uid}/compensation` · `POST /panel/api/compensation_all` | 逐号查待领补偿（只读）· 单号领取 · 全部领取（返回 `claimed/skipped/errored/credit` 明细） |
 | 任务 | `GET /panel/api/accounts/{uid}/tasks` · `POST .../tasks/accept` · `accept_all` · `claim` · `auto` · `auto_all` · `POST /panel/api/tasks/scan_all` · `tasks/run_queue` · `GET /panel/api/tasks/queue` · `GET /panel/api/school/vouchers` | 任务查询、接受、领奖、单任务/一键全做、全账号扫描、队列执行、队列状态 |
@@ -640,13 +705,15 @@ DeepSeek 系上游模型原生工具调用语法是带全角竖线 `｜｜` 分�
 
 | 视图 | 功能 |
 |---|---|
-| **用量分析**（默认首页） | 请求数/Token/延迟/速率指标卡、Token 时序图（Recharts）、按账号/模型/域的用量明细、积分消耗折算与积分扣除历史 |
+| **用量分析**（默认首页） | 首屏显示账户积分总余额、蓝色普通积分和右侧橙色临期积分，可展开逐号查看；下方为按所选时段统计的用量、趋势与积分扣除明细。手机端使用两列带标签明细与独立排序控件 |
 | **账号池** | 健康/冷却/暂停/禁用统计与明细、积分量条与到期批次、单号运维按钮（签到/余额/任务/暂停/禁用/解冻/移除）、批量签到/旅行/活跃/保活、模型锁池表（按域+模型聚合限流与解锁倒计时）、官方补偿卡片（先查后领 + 截止倒计时） |
 | **积分构成** | 积分到期分布图、按来源归并的面额与构成对比、逐包到期明细（按 `package_detail_limit` 折叠） |
-| **模型与档位** | 实时积分倍率（含生效价/夜间折扣）、默认思考档、支持档位、上下文与最大输出、实测钳制标注；支持关键词/域/能力/思考档/价格组合筛选与排序 |
+| **模型与档位** | 对话、图片与视频目录；点击复制模型 ID。对话目录含实时积分倍率、思考档、上下文与最大输出、实测钳制标注，支持组合筛选与排序 |
 | **任务中心** | 全账号待办扫描、按账号串行队列执行与并发控制、实时进度与券码查询 |
 | **运行日志** | SQLite 持久化的请求记录表（含来源 IP、耗时、Token、积分、缓存命中率与请求 ID 详情），按 IP·UA·模型·账号与结果筛选 + 时间范围；系统运行日志三频道实时流；积分变动历史表 |
 | **系统配置** | 分组表单在线编辑 `config.json`，清晰标注「需重启」徽标（仅真正装配期字段）；提示词模式选择 + **多行提示词正文编辑** + 「载入当前生效提示词」按钮；保存后自动展示「已立即生效」或差分出的需重启项 |
+
+首页余额读取本地快照，包含暂停和禁用账号最后一次查询到的余额，不把企业不限量账号的调度占位值计入总数。临期是余额的一部分，窗口跟随 `pool.expiring_soon`，未设置或关闭路由窗口时按 7 天展示。展开后灰色表示已用额度。点击「刷新余额」会主动查询上游；切换下方统计时间范围只影响用量和扣除记录。只有积分、没有 Token 的按次消费计入总扣费，不参与每百万 Token 单价折算。
 
 顶部提供「刷新」（向上游全量刷真实余额）与「添加账号」（OAuth 登录或 cockpit JSON 导入）。
 
@@ -666,7 +733,7 @@ DeepSeek 系上游模型原生工具调用语法是带全角竖线 `｜｜` 分�
 `Dockerfile` 为多阶段构建：
 
 1. **前端阶段** `node:22-alpine`：`npm ci` + `npm run build` 产出 `dist/`；
-2. **Go 编译阶段** `golang:1.23-alpine`：使用 `GOPROXY=https://goproxy.cn` 拉依赖，以 `CGO_ENABLED=0` 编译四个纯静态二进制：
+2. **Go 编译阶段** `golang:1.23-alpine`：使用默认 Go 模块源和校验服务拉取依赖，以 `CGO_ENABLED=0` 编译四个纯静态二进制：
    - `/app/wb2api`（主网关）
    - `/app/login`（`cmd/login`）、`/app/signin_bin`（`cmd/signin`）、`/app/credit`（`cmd/credit`）
 3. **运行阶段** `alpine:3.20`：包含 `python3`、`bash`、`curl/wget`（wget 用于健康检查）、时区数据等；以非 root 用户 `app`（uid 10001）运行，预建 `/app/auths` 和 `/app/data`（属主 10001）；内置 `HEALTHCHECK` 每 30s 检查一次 `/healthz`。
@@ -700,9 +767,7 @@ python3 scripts/probe_max_tokens.py --base http://127.0.0.1:7863/v1 --key your-a
 
 ### 账号恢复与管理
 
-- **Session 失效禁用恢复**：12153 连续 3 次导致账号 `disabled=true` 后：
-  1. 推荐在面板点「添加账号」或单账号「重新登录」（如客户端支持）重新授权覆盖 `auths/` 下凭证，然后点「解冻/复活」（`revive`）；
-  2. 或执行 `./login.sh` 重新登录同 UID 账号，再在面板点「解冻」（或调 `POST /panel/api/accounts/{uid}/revive`）清除 `disabled` 状态。`disabled` 存在 SQLite `pool_state` 中，复活后持久化状态也会同步更新。
+- **凭证管理**：账号池显示访问凭证的剩余时间，单号「保活」可立即刷新。保活连续 3 次收到 12153 会禁用账号；明确撤销授权则立即停用，须在面板重新授权同一账号。面板登录或导入成功后自动恢复选号。凭证更新与登录、移除协调写盘；写回失败时，同进程下一次刷新先重试落盘，避免重复提交旧刷新令牌。
 - **直接改凭证文件**：手动往 `auths/` 放入新的 `workbuddy-<uid>.json` 后，可重启进程或调用面板「添加账号」触发 `SyncToDir` 对齐。移除账号建议在面板点「移除」（会同时从池和磁盘清理），只手动删 `auths/` 文件在重启 `SyncToDir` 时也会从池中剔除。
 
 ## 安全与合规
@@ -710,7 +775,7 @@ python3 scripts/probe_max_tokens.py --base http://127.0.0.1:7863/v1 --key your-a
 ### 凭据与数据库保护
 
 - **凭证明文存储**：`auths/workbuddy-<uid>.json` 内存放明文 `accessToken` / `refreshToken`。程序刷新 token 时通过 `SaveAtomic` 以 `0600` 权限原子写回（先写 `.tmp` 再 rename）；初次手工放置或 `login.sh` 写入的文件建议确认权限为 `chmod 600 auths/*.json`。
-- **SQLite 文件权限**：SQLite 主库 `workbuddy.db` 由网关进程直接创建（默认遵循 umask，通常 `0644`，不存任何 token 明文，只存脱敏账号标签、UID 与指标）。如果担心积分数据或调用来源 IP 泄露，建议数据目录 `data/` 保持 `0700` 或限制属主访问（Docker 中已按运行用户隔离）。
+- **SQLite 文件权限**：SQLite 主库 `workbuddy.db` 包含账号运行态、积分、用量、请求元数据和视频任务回执（可能含临时签名下载 URL）。建议数据目录 `data/` 保持 `0700` 或限制属主访问。
 - **git 隔离**：`.gitignore` 已排除 `auths/`、`data/`、`backups/`、`config.json`、`*.key`、`*.pem`、`*.env`、`docs/` 以及除 `README.md` 外的所有 `*.md` 文件。**切勿**强制 `git add -f` 提交凭证或数据库文件。
 - **日志脱敏**：stdout 表格日志和 SQLite `request_logs` 表**绝不记录** `Authorization` 头、提示词正文、模型回复正文或 token 明文；日志中账号标签只显示昵称与 UID 前 8 位。
 
@@ -815,7 +880,7 @@ user: "0:0"
 │   ├── auth/                  # 凭证解析、Realm()/企业版判定、refresh 并发锁与 SaveAtomic 落盘（auths/*.json）
 │   ├── pool/                  # 账号池：选号策略（加权/轮询/顺序耗尽）、冷却熔断、积分快照、StateBackend 持久化接口
 │   ├── server/                # HTTP 网关核心：chatCompletions 主循环、错误策略、按 system 指纹分桶降级 degrade.go、
-│   │                          #   联网搜索 messages.go/search.go、限流错误兜底
+│   │                          #   三协议适配 compat_*.go、托管工具 hosted.go、媒体 media*.go、联网搜索与 MCP
 │   ├── upstream/              # 上游协议客户端：SSE 处理(sse.go)、负载改写(payload.go/thinking.go)、DSML 还原(dsml.go)、
 │   │                          #   错误分类(client.go Classify)、头族(headers.go)、签到/旅行/成长任务 RPC
 │   ├── storage/               # 【阶段 3 新增】SQLite 底座：schema 迁移(storage.go)、kv_blobs(kv.go)、

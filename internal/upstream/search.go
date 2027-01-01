@@ -129,6 +129,9 @@ type searchRequestBody struct {
 // 返回的 error 在 HTTP 非 2xx 或业务 code != 0 时是 *Error（带 Kind，供 handler
 // 决定是否罚号），其余（序列化/读体失败）是普通 error（传输层故障不罚号）。
 func (c *Client) Search(ctx context.Context, a *auth.Auth, query string, maxResults int, meta ChatMeta) (*SearchOutcome, error) {
+	if a.Retired() {
+		return nil, retiredError()
+	}
 	query = strings.TrimSpace(query)
 	if len(query) < SearchMinQueryLen {
 		return nil, &Error{Kind: ErrClient, Msg: fmt.Sprintf("search query must be at least %d characters", SearchMinQueryLen)}
@@ -168,7 +171,7 @@ func (c *Client) doSearch(req *http.Request) (*SearchOutcome, error) {
 		return nil, fmt.Errorf("read body: %w", err)
 	}
 	if resp.StatusCode >= 400 {
-		kind := Classify(resp.StatusCode, string(raw))
+		kind := classifyResponse(resp, raw)
 		return nil, &Error{Kind: kind, Status: resp.StatusCode, Msg: truncate(string(raw), 200)}
 	}
 	// 成功响应没有 data 包裹：code/msg 与结果字段同级，用嵌入结构一次性解出。

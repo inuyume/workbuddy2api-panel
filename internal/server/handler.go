@@ -8,11 +8,12 @@ import (
 	"fmt"
 	"io"
 	"log"
+	"maps"
 	"net"
 	"net/http"
 	"os"
+	"sort"
 	"strings"
-
 	"sync"
 	"time"
 
@@ -24,12 +25,14 @@ import (
 	"github.com/linguo2625469/workbuddy2api-panel/internal/prompt"
 	"github.com/linguo2625469/workbuddy2api-panel/internal/reqlog"
 	"github.com/linguo2625469/workbuddy2api-panel/internal/session"
+	"github.com/linguo2625469/workbuddy2api-panel/internal/storage"
 	"github.com/linguo2625469/workbuddy2api-panel/internal/upstream"
 	"github.com/linguo2625469/workbuddy2api-panel/internal/usage"
 )
 
 // Config handler 依赖。
 type Config struct {
+	Version   string
 	Pool      *pool.Pool
 	Upstream  *upstream.Client
 	APIKey    string // 空 = 不鉴权（静态值；与 Live 同时给出时 Live 优先）
@@ -73,6 +76,8 @@ type Config struct {
 
 	// RequestLog 请求指标与脱敏 JSONL 归档（可选；nil = 不记录）。
 	RequestLog *reqlog.Recorder
+	// 视频的后续查询必须发给提交任务的同一个账号。
+	MediaDB *storage.DB
 
 	// RecordClientInfo 是否在请求日志里记录调用来源（客户端 IP / User-Agent）。
 	// 来自 logging.request_client_info（缺省 true）；关闭时 reqlog 事件的来源字段
@@ -181,9 +186,21 @@ func NewHandler(cfg Config) *Handler {
 	}
 	h := &Handler{cfg: cfg, mux: http.NewServeMux()}
 	h.mux.HandleFunc("POST /v1/chat/completions", h.withAuth(h.chatCompletions))
-	// 联网搜索（Anthropic Messages 兼容形态，见 messages.go）。路径刻意不占用
-	// /v1/messages——那是 Anthropic 模型对话的标准路径，留给未来的 chat 转发。
+	h.mux.HandleFunc("POST /v1/messages", h.withAuth(h.compatChat))
+	h.mux.HandleFunc("POST /v1/messages/count_tokens", h.withAuth(h.countTokens))
+	h.mux.HandleFunc("POST /v1/responses", h.withAuth(h.compatChat))
+	// 保留独立的搜索 provider，和 Messages 对话路由分开。
 	h.mux.HandleFunc("POST /v1/search/messages", h.withAuth(h.messages))
+	h.mux.HandleFunc("POST /v1/search", h.withAuth(h.toolRequest))
+	h.mux.HandleFunc("POST /v1/fetch", h.withAuth(h.toolRequest))
+	h.mux.HandleFunc("POST /v1/images/generations", h.withAuth(h.toolRequest))
+	h.mux.HandleFunc("POST /v1/images/edits", h.withAuth(h.toolRequest))
+	h.mux.HandleFunc("POST /v1/videos/generations", h.withAuth(h.toolRequest))
+	h.mux.HandleFunc("POST /v1/videos", h.withAuth(h.toolRequest))
+	h.mux.HandleFunc("POST /v1/videos/tasks", h.withAuth(h.toolRequest))
+	h.mux.HandleFunc("GET /v1/videos/{id}", h.withAuth(h.toolRequest))
+	h.mux.HandleFunc("GET /v1/generation/models", h.withAuth(h.toolRequest))
+	h.mux.HandleFunc("POST /mcp", h.withAuth(h.mcp))
 	h.mux.HandleFunc("GET /v1/models", h.withAuth(h.models))
 	h.mux.HandleFunc("GET /status", h.withAuth(h.status))
 	h.mux.HandleFunc("GET /healthz", h.healthz)
@@ -196,6 +213,9 @@ func NewHandler(cfg Config) *Handler {
 func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	if h.cfg.RequestLog != nil && h.tracedRequest(r) {
 		trace := &requestTrace{id: reqlog.NewRequestID(), start: time.Now(), path: r.URL.Path}
+		if r.Method == http.MethodGet && strings.HasPrefix(trace.path, "/v1/videos/") {
+			trace.path = "/v1/videos/{id}"
+		}
 		if isSearchPath(r.URL.Path) {
 			// 搜索不是模型调用，但面板「模型」列空着无法区分这类流量；
 			// 用产品名标注（与 chat 的 model 字段并列展示）。
@@ -227,10 +247,17 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 // 不记账等于在面板「请求记录」里完全看不见搜索流量（此前正是如此——只挂
 // /v1/chat/completions 一个硬编码路径）。
 func (h *Handler) tracedRequest(r *http.Request) bool {
+	if r.Method == http.MethodGet && strings.HasPrefix(r.URL.Path, "/v1/videos/") {
+		return true
+	}
 	if r.Method != http.MethodPost {
 		return false
 	}
-	return r.URL.Path == "/v1/chat/completions" || isSearchPath(r.URL.Path)
+	switch r.URL.Path {
+	case "/v1/chat/completions", "/v1/messages", "/v1/responses", "/v1/search/messages", "/v1/images/generations", "/v1/images/edits", "/v1/videos/generations", "/v1/videos", "/v1/videos/tasks", "/v1/fetch", "/v1/search", "/mcp":
+		return true
+	}
+	return false
 }
 
 // isSearchPath 判断是否为搜索端点。
@@ -240,7 +267,15 @@ func isSearchPath(path string) bool {
 
 func (h *Handler) withAuth(next http.HandlerFunc) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
-		if !httpauth.VerifyBearer(r, h.loadLive().APIKey) {
+		verify := httpauth.VerifyAPIKey
+		if r.URL.Path == "/status" {
+			verify = httpauth.VerifyBearer
+		}
+		if !verify(r, h.loadLive().APIKey) {
+			if strings.HasPrefix(r.URL.Path, "/v1/messages") {
+				writeMessagesError(w, http.StatusUnauthorized, "authentication_error", "missing or invalid API key")
+				return
+			}
 			writeOpenAIError(w, http.StatusUnauthorized, "invalid_api_key", "missing or invalid API key")
 			return
 		}
@@ -430,7 +465,8 @@ func applyModelInfoFields(entry map[string]any, mi upstream.ModelInfo) map[strin
 func (h *Handler) modelList() []map[string]any {
 	out := make([]map[string]any, 0)
 	// models.hidden 黑名单：快照外提，避免逐条目重复 Load。
-	hidden := h.loadLive().HiddenModels
+	live := h.loadLive()
+	hidden := live.HiddenModels
 	for _, mi := range h.fetchDynamicModels() {
 		if _, ok := hidden["cn:"+mi.ID]; ok {
 			continue
@@ -504,6 +540,32 @@ func (h *Handler) modelList() []map[string]any {
 				}
 			}
 			out = append(out, entry)
+		}
+	}
+	// Only advertise concrete aliases whose targets are in the visible catalog.
+	// Wildcard patterns are routing rules, not model IDs.
+	if len(live.ModelAliases) > 0 {
+		byID := make(map[string]object, len(out))
+		for _, m := range out {
+			byID[str(m["id"])] = m
+		}
+		var aliases []string
+		for name := range live.ModelAliases {
+			if !strings.HasSuffix(name, "*") {
+				aliases = append(aliases, name)
+			}
+		}
+		sort.Strings(aliases)
+		for _, name := range aliases {
+			realm, bare := resolveModel(live.ModelAliases[name])
+			if _, blocked := hidden["cn:"+name]; blocked {
+				continue
+			}
+			if source := byID[realm+":"+bare]; source != nil {
+				entry := maps.Clone(source)
+				entry["id"] = name
+				out = append(out, entry)
+			}
 		}
 	}
 	return out
@@ -592,9 +654,6 @@ func cachedModelsSnapshot() []upstream.ModelInfo {
 }
 
 func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
-	// 客户端 IP 提取（按请求传递到 ChatStream，不透传时 upstream 侧忽略）；
-	// 消除早年共享字段方案的并发交叉污染（issue：ClientIP 竞态）。
-	clientIP := upstream.ExtractClientIP(r)
 	// 请求体无大小上限（max_body_mb 已移除，对齐上游）：完整读入，超限类问题交由
 	// 上游自然返回错误（其响应经既有错误分类链路透出，信息量更大）。#41 的截断
 	// 防御语义保留在读错误路径——移除预拦截后，截断只可能来自客户端自己断流，
@@ -604,11 +663,34 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 		writeOpenAIError(w, http.StatusBadRequest, "invalid_request", "read body: "+err.Error())
 		return
 	}
+	h.executeChat(w, r, body, nil)
+}
+
+// executeChat is shared by Chat, Messages and Responses. The adapter only
+// consumes normalized output; selection, retries, leases and accounting stay here.
+func (h *Handler) executeChat(w http.ResponseWriter, r *http.Request, body []byte, reply *protocolReply) {
+	clientIP := upstream.ExtractClientIP(r)
+	reject := func(status int, code, msg, hint string) {
+		if reply != nil {
+			reply.fail(status, code, msg)
+		} else {
+			writeOpenAIErrorHint(w, status, code, msg, hint)
+		}
+	}
 	var peek struct {
 		Stream bool   `json:"stream"`
 		Model  string `json:"model"`
 	}
-	_ = json.Unmarshal(body, &peek)
+	if err := json.Unmarshal(body, &peek); err != nil || strings.TrimSpace(peek.Model) == "" {
+		reject(http.StatusBadRequest, "invalid_request_error", "expected a JSON object with a model and an optional boolean stream", "")
+		return
+	}
+	live := h.loadLive()
+	requested := peek.Model
+	peek.Model = live.ResolveAlias(requested)
+	if requested != peek.Model {
+		body = rewriteModel(body, peek.Model)
+	}
 
 	// 工具名名单：上游在没有 tools 的请求里会把工具调用吐成原生标记文本
 	// （见 upstream/dsml.go），修复层用它做严格判定。名单来自「本请求声明的 tools」
@@ -621,6 +703,10 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 	// bareModel 用于选号/粘性/出站 body 重写（前缀是网关侧路由协议，上游只认裸名）。
 	// 裸名 → ("cn", 原串)，CN 现状零回归。
 	realm, bareModel, realmExplicit := resolveModelDetail(peek.Model)
+	if strings.TrimSpace(bareModel) == "" {
+		reject(400, "invalid_request_error", "missing model name", "")
+		return
+	}
 	modelRate := ""
 	if h.cfg.Upstream != nil {
 		modelRate = h.cfg.Upstream.ModelRate(realm, bareModel)
@@ -629,11 +715,16 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 	// 语义 = 「裸名不绑定单一域」：首选域（裸名默认 cn）选不到可用号（账号级冷却/熔断/
 	// 在途占满，或该域账号对这个模型 11102 后进入模型级负缓存）时，改用另一域再选一次；
 	// 显式 cn:/global: 前缀保持原语义，永不回退。
-	crossRealm := !realmExplicit && h.cfg.Pool.CrossDomainFallback()
+	_, otherHidden := live.HiddenModels[otherRealm(realm)+":"+bareModel]
+	globalOff := !auth.GlobalEnabled() || (h.cfg.Live != nil && live.GlobalEnabled != nil && !*live.GlobalEnabled)
+	crossRealm := !realmExplicit && !otherHidden && !globalOff && h.cfg.Pool.CrossDomainFallback()
 
 	// 请求级统计：出口即打一行表格日志（任何路径都会走到）。
 	st := newChatStat(time.Now(), body, peek.Stream)
 	if tr := requestTraceFrom(r); tr != nil {
+		if prev := tr.stat; prev != nil && reply != nil {
+			defer func() { st.includePrevious(prev) }()
+		}
 		tr.stat = st
 		// 来源在 ServeHTTP 入口采集（此时才知道开关与请求头），此处转交给统计对象，
 		// 让 stdout 流水行与归档事件共用同一份来源值，两处不会漂移。
@@ -643,8 +734,9 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 
 	// models.hidden 黑名单：点名调用直接拒绝，不打上游、不占选号。
 	// 与 /v1/models 的列表过滤对称（只藏列表不够，知道名字仍可硬调）。
-	if _, hide := h.loadLive().HiddenModels[realm+":"+bareModel]; hide {
-		writeOpenAIErrorHint(w, http.StatusBadRequest, "model_unavailable",
+	_, aliasHidden := live.HiddenModels["cn:"+requested]
+	if _, hide := live.HiddenModels[realm+":"+bareModel]; hide || (peek.Model != requested && aliasHidden) || (realm == "global" && globalOff) {
+		reject(http.StatusBadRequest, "model_unavailable",
 			"model is hidden by gateway configuration, try another model", "")
 		st.status = http.StatusBadRequest
 		st.outcome = reqlog.OutcomeHTTPError
@@ -890,7 +982,7 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 		}
 		st.uid = acct.UID
 		// 同步昵称：请求流水行只写 uid8 时无法直观看是哪一号，昵称随本次选号带入日志行。
-		st.nick = acct.Nickname
+		st.nick = acct.NicknameValue()
 		if crossRealm && h.cfg.Upstream != nil && acct.Realm() != realm {
 			// 跨域回退命中：按实际服务域取积分倍率，用量/账本记的是真实域口径，
 			// 而不是请求前缀声明的域。
@@ -918,7 +1010,16 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 			if err := h.cfg.Upstream.RefreshToken(acct); err != nil {
 				lastErr = err
 				var ue *upstream.Error
-				if errors.As(err, &ue) && ue.Kind == upstream.ErrSessionDead {
+				if upstream.Revoked(err) {
+					h.cfg.Pool.DisableRevoked(acct)
+					fail(acct.UID)
+					reject(http.StatusServiceUnavailable, "session_revoked", "upstream session revoked; please sign in again", "")
+					st.status, st.outcome = http.StatusServiceUnavailable, reqlog.OutcomeHTTPError
+					return
+				} else if acct.Retired() {
+					fail(acct.UID)
+					break
+				} else if errors.As(err, &ue) && ue.Kind == upstream.ErrSessionDead {
 					h.cfg.Pool.Disable(acct.UID, "refresh session dead")
 				} else {
 					h.cfg.Pool.NoteError(acct.UID)
@@ -928,10 +1029,6 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 					break // ctx 取消：终止轮转（refresh 失败换号退避）
 				}
 				continue
-			}
-			if err := acct.SaveAtomic(); err != nil {
-				// 刷新成功但落盘失败：下次启动会用旧 token，必须暴露
-				log.Printf("ERR: [server] chat refresh acct=%s: save auth failed: %v", logfmt.Label(acct.UID, acct.Nickname), err)
 			}
 		}
 
@@ -989,6 +1086,13 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 				kind = upstream.Classify(status, string(respBody))
 				uerr = &upstream.Error{Kind: kind, Status: status, Msg: string(respBody)}
 			}
+			if kind == upstream.ErrSessionRevoked {
+				h.cfg.Pool.DisableRevoked(acct)
+				fail(acct.UID)
+				reject(http.StatusServiceUnavailable, "session_revoked", "upstream session revoked; please sign in again", "")
+				st.status, st.outcome = http.StatusServiceUnavailable, reqlog.OutcomeHTTPError
+				return
+			}
 			// 内容拦截误报（passthrough/append 模式首遇）：判定为 system 指纹误报，
 			// 触发降级到次日 00:00 CST，换 Degraded 中性提示词同请求内重试（append
 			// 降级重试同样退化为 replace——原文在场只会确定性再撞 400）。
@@ -1015,7 +1119,7 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 					// 空 body 兜底：无上游原文可透传，保留可读分类文案（不编造原文）。
 					msg = "content blocked by upstream content firewall"
 				}
-				writeOpenAIErrorHint(w, http.StatusBadRequest, "content_blocked", msg,
+				reject(http.StatusBadRequest, "content_blocked", msg,
 					h.hintOf(upstream.ErrContentBlocked, string(respBody), bareModel, reqHasImage, uerr))
 				st.status = http.StatusBadRequest
 				st.outcome = reqlog.OutcomeHTTPError
@@ -1030,7 +1134,7 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 			if kind == upstream.ErrPromptTooLong {
 				h.applyErrorPolicy(acct.UID, kind, string(respBody), bareModel, uerr)
 				fail(acct.UID)
-				writeOpenAIErrorHint(w, http.StatusBadRequest, "prompt_too_long", promptTooLongMessage(string(respBody)),
+				reject(http.StatusBadRequest, "prompt_too_long", promptTooLongMessage(string(respBody)),
 					h.hintOf(upstream.ErrPromptTooLong, string(respBody), bareModel, reqHasImage, uerr))
 				st.status = http.StatusBadRequest
 				st.outcome = reqlog.OutcomeHTTPError
@@ -1045,7 +1149,7 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 				if strings.TrimSpace(msg) == "" {
 					msg = "image request was rejected by upstream"
 				}
-				writeOpenAIErrorHint(w, http.StatusBadRequest, "image_invalid", msg,
+				reject(http.StatusBadRequest, "image_invalid", msg,
 					h.hintOf(upstream.ErrImageInvalid, string(respBody), bareModel, reqHasImage, uerr))
 				st.status = http.StatusBadRequest
 				st.outcome = reqlog.OutcomeHTTPError
@@ -1063,7 +1167,7 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 				if strings.TrimSpace(msg) == "" {
 					msg = "chat request body was rejected by upstream"
 				}
-				writeOpenAIErrorHint(w, http.StatusBadRequest, "bad_params", msg,
+				reject(http.StatusBadRequest, "bad_params", msg,
 					h.hintOf(upstream.ErrBadParams, string(respBody), bareModel, reqHasImage, uerr))
 				st.status = http.StatusBadRequest
 				st.outcome = reqlog.OutcomeHTTPError
@@ -1081,7 +1185,7 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 				if strings.TrimSpace(msg) == "" {
 					msg = "upstream capacity is full (queue.full); retry after a short wait"
 				}
-				writeOpenAIErrorHint(w, http.StatusServiceUnavailable, "upstream_busy", msg,
+				reject(http.StatusServiceUnavailable, "upstream_busy", msg,
 					h.hintOf(upstream.ErrUpstreamBusy, string(respBody), bareModel, reqHasImage, uerr))
 				st.status = http.StatusServiceUnavailable
 				st.outcome = reqlog.OutcomeHTTPError
@@ -1122,10 +1226,20 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 			// 第二个参数为 true = 名单为空时启用弱判定——tools 声明在链路上丢失是
 			// 实测最常见的泄漏成因，只做严格判定等于对主场景不设防。
 			repair := upstream.NewMarkupRepair(declaredTools, true)
+			opts := []upstream.StreamOption{upstream.WithErrorFrameObserver(func(payload string) { errFrame = payload }), upstream.WithMarkupRepair(repair)}
+			if reply != nil {
+				opts = append(opts, upstream.WithChunkSink(reply.consume))
+			}
 			sErr := upstream.StreamHint(w, stats, upstream.FrameHintFunc(func() upstream.HintContext {
 				return h.hintContext(bareModel, reqHasImage)
-			}), upstream.WithErrorFrameObserver(func(payload string) { errFrame = payload }),
-				upstream.WithMarkupRepair(repair))
+			}), opts...)
+			if reply != nil && (errFrame != "" || sErr != nil) {
+				msg := "incomplete upstream stream"
+				if errFrame != "" {
+					msg = errFrame
+				}
+				reply.fail(http.StatusBadGateway, "upstream_stream", msg)
+			}
 			switch {
 			case upstream.IsEmptyStreamError(sErr):
 				// 上游 200 但空流（0 有效帧）：StreamHint 已写 error 帧 + [DONE]
@@ -1148,6 +1262,8 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 				st.outcome = reqlog.OutcomeStreamError
 				log.Printf("WARN: [server] stream acct=%s model=%s: upstream error frame kind=%s payload=%s",
 					logfmt.Label(acct.UID, acct.Nickname), bareModel, kind, logfmt.Truncate(errFrame, 200))
+			case sErr != nil && reply != nil && reply.writeErr == nil && r.Context().Err() == nil:
+				st.status, st.outcome = http.StatusBadGateway, reqlog.OutcomeStreamError
 			case sErr != nil:
 				// 客户端写失败（断连）：上游帧无恙，账号健康——账号侧照常记成功
 				// （与 default 同语义），请求日志归为 Interrupted（人已走，未完成）。
@@ -1204,17 +1320,29 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 				st.hasCredit = true
 				if total, tok := stats.TotalTokens(); tok && total > 0 {
 					h.cfg.Pool.NoteModelCost(acct.UID, bareModel, credit, total)
+				} else if st.totalTokens > 0 {
+					h.cfg.Pool.NoteModelCost(acct.UID, bareModel, credit, int(st.totalTokens))
+				} else {
+					h.cfg.Pool.NoteCharge(acct.UID, credit)
 				}
 			}
 			rc.Close()
 			return
 		}
-		resp, err := upstream.Aggregate(rc)
+		aggregate := upstream.Aggregate
+		if reply != nil {
+			aggregate = upstream.AggregateComplete
+		}
+		resp, err := aggregate(rc)
 		rc.Close()
 		if err != nil {
+			var ue *upstream.Error
+			if errors.As(err, &ue) {
+				h.applyErrorPolicy(acct.UID, ue.Kind, ue.Msg, bareModel, ue)
+			}
 			recordAttempt(acct.UID, pool.TokenUsageDelta{}, 0, false, attemptStarted, 0)
 			// 上游流解析失败：客户端还没看到任何输出，回 502 并告知原因。
-			writeOpenAIError(w, http.StatusBadGateway, "upstream_parse", err.Error())
+			reject(http.StatusBadGateway, "upstream_parse", err.Error(), "")
 			st.status = http.StatusBadGateway
 			st.outcome = reqlog.OutcomeHTTPError
 			return
@@ -1240,7 +1368,15 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 		if st.hasCache {
 			cacheMissWarn.noteCacheTokens(bareModel, st.promptTokens, st.cacheHit, st.cacheMiss)
 		}
-		writeJSON(w, http.StatusOK, resp)
+		if reply != nil {
+			if err := reply.consume(resp); err != nil {
+				reject(http.StatusBadGateway, "upstream_parse", err.Error(), "")
+				st.status, st.outcome = http.StatusBadGateway, reqlog.OutcomeHTTPError
+				return
+			}
+		} else {
+			writeJSON(w, http.StatusOK, resp)
+		}
 		st.status = http.StatusOK
 		st.outcome = reqlog.OutcomeSuccess
 		st.toks = completionTokens(resp)
@@ -1254,7 +1390,11 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 		if hasCredit {
 			st.credit = credit
 			st.hasCredit = true
-			h.cfg.Pool.NoteModelCost(acct.UID, bareModel, credit, total)
+			if total > 0 {
+				h.cfg.Pool.NoteModelCost(acct.UID, bareModel, credit, total)
+			} else {
+				h.cfg.Pool.NoteCharge(acct.UID, credit)
+			}
 		}
 		return
 	}
@@ -1339,7 +1479,7 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 		}
 		status = http.StatusBadRequest
 	}
-	writeOpenAIErrorHint(w, status, code, msg, hint)
+	reject(status, code, msg, hint)
 	st.status = status
 	st.outcome = reqlog.OutcomeHTTPError
 }
@@ -1396,18 +1536,15 @@ func promptTooLongMessage(body string) string {
 }
 
 // usageCreditTotal 从聚合响应取 usage.credit 与 total_tokens（成本台账非流式入口）。
-// 任一字段缺失/非法 → ok=false（不记录）。
+// 单独的 credit 仍属于扣费观测，但不参与每千 token 单价。
 func usageCreditTotal(resp map[string]any) (credit float64, total int, ok bool) {
 	usage, _ := resp["usage"].(map[string]any)
 	if usage == nil {
 		return 0, 0, false
 	}
-	c, _ := usage["credit"].(float64)
+	c, known := usage["credit"].(float64)
 	t, _ := usage["total_tokens"].(float64)
-	if t <= 0 {
-		return 0, 0, false
-	}
-	return c, int(t), true
+	return c, max(0, int(t)), known && c >= 0
 }
 
 // rotateBackoff 轮转间指数退避 + 抖动（WAF 403 修复 P0-2）：第 i 次轮转失败

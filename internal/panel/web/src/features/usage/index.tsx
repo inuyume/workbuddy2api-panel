@@ -13,6 +13,7 @@ import { Loading, NoData, Problem, Refresh, Section, Segments, Stats } from '@/c
 import { Skeleton } from '@/components/ui/skeleton'
 import { buttonVariants } from '@/components/ui/button'
 import type { Credit, Snapshot, UsageRow } from './data'
+import {CreditOverview} from './credit-overview'
 
 const Trends=lazy(()=>import('./trends'))
 const rate=(t:Credit)=>t.credit_samples>0 && t.credit_tokens>0 ? fmt(t.credits_per_1m_tokens):'—'
@@ -54,7 +55,7 @@ function Details({data}:{data:Snapshot}) {
       ]}/>
     </Section>
     <Section title="积分扣除明细" description="只按同时记录了积分与 Token 的样本折算单价。" tools={<Segments label="积分维度" value={model?'model':'account'} items={{model:'按模型',account:'按账号'}} onChange={detail=>update({detail})}/> }>
-      <div className="toolbar mb-3 gap-x-5"><span>每百万 Token <b>{rate(t)}</b> 积分</span><span className="note">有效样本 {fmt(t.credit_samples)} 次</span><span className="note">匹配 {fmt(t.credit_tokens)} Token</span></div>
+      <div className="toolbar mb-3 gap-x-5"><span>每百万 Token <b>{rate(t)}</b> 积分</span><span className="note">积分记录 {fmt(t.credit_samples)} 次</span><span className="note">匹配 {fmt(t.credit_tokens)} Token</span></div>
       <DataTable id="credits" label="积分扣除明细" rows={(model?data.credit_by_model:data.credit_by_account) ?? []} empty="暂无积分扣除记录" columns={[
         {title:model?'模型':'账号',value:r=>model?r.key:nameOf(remarks,r.key,r.nickname)},
         {title:model?'倍率':'域',value:r=>model?r.rate||'未知':region(r.realm)},
@@ -68,9 +69,8 @@ function Details({data}:{data:Snapshot}) {
   </>
 }
 
-function Dashboard({data}:{data:Snapshot}) {
+function Dashboard({data,hasAccounts}:{data:Snapshot;hasAccounts:boolean}) {
   const t=data.totals
-  const {data:overview}=useQuery(overviewQuery)
   return <>
     <Stats items={[
       {label:'总 Token',value:<span title={fmt(t.total_tokens)}>{compact(t.total_tokens)}</span>,note:<span className="flex flex-wrap items-center gap-1"><ArrowDownToLine aria-label="输入" className="size-3"/>{compact(t.prompt_tokens)} <ArrowUpFromLine aria-label="输出" className="ml-1 size-3"/>{compact(t.completion_tokens)}</span>},
@@ -78,26 +78,28 @@ function Dashboard({data}:{data:Snapshot}) {
       {label:'尝试成功率',value:percent(t.requests-t.errors,t.requests),note:`平均延迟 ${latency(t.avg_latency_ms)}`},
       {label:'扣除积分',value:t.credit_samples?fmt(t.credits):'—',note:`缓存命中率 ${cacheRate(t)}`},
     ].map((item,i)=>{const Icon=[Layers3,Send,CircleCheck,Coins][i];return {...item,label:<><Icon aria-hidden className="size-4"/>{item.label}</>,key:item.label}})}/>
-    {!overview?.total && !t.requests ? <Section title="开始记录用量"><NoData title="还没有接入账号">添加账号并发起首次调用后，这里会显示 Token 趋势和积分消耗。</NoData><div className="flex justify-center"><Link className={buttonVariants()} to="/accounts">前往账号池</Link></div></Section>:
+    {!hasAccounts && !t.requests ? <Section title="开始记录用量"><NoData title="还没有接入账号">添加账号并发起首次调用后，这里会显示 Token 趋势和积分消耗。</NoData><div className="flex justify-center"><Link className={buttonVariants()} to="/accounts">前往账号池</Link></div></Section>:
       <Suspense fallback={<Skeleton className="h-[490px]"/>}><Trends points={data.series??[]}/></Suspense>}
     {t.requests>0 && <div className="pair">
       <Rankings title="模型用量排行" type="model" rows={data.by_model??[]} total={t.total_tokens}/>
       <Rankings title="账号用量排行" type="account" rows={data.by_account??[]} total={t.total_tokens}/>
     </div>}
     <Details data={data}/>
-    <p className="note">{data.since && `数据始于 ${data.since.replace('T',' ')}，`}{fmt(data.buckets)} 个分桶，文件 {fmt(Math.ceil(data.file_bytes/1024))} KB</p>
+    <p className="note">{data.since && `数据始于 ${data.since.replace('T',' ')}，`}{fmt(data.buckets)} 个统计分桶</p>
   </>
 }
 
 export default function UsagePage(){
+  const {data:overview}=useQuery(overviewQuery)
   const [filters]=useFilters()
   const params=rangeQuery(filters,'usage')?.toString()
   const query=useQuery({queryKey:['usage',params],enabled:params!==undefined,queryFn:({signal})=>get<Snapshot>(`usage?${params}`,signal)})
   const d=query.data
   return <>
+    {overview && <CreditOverview overview={overview}/>}
     <div className="page-head"><div className="toolbar"><TimeRange/>{params!==undefined && <Refresh query={query}/>}</div>
       {d && <span className="note">{(d.window_from||d.window_to) && `${d.window_from?dateLabel(d.window_from):'起始'} 至 ${d.window_to?dateLabel(d.window_to):'现在'}　`}更新于 {dateLabel(d.generated,'time')}</span>}
     </div>
-    {params!==undefined && (query.error?<Problem error={query.error} retry={query.refetch}/>:d?<Dashboard data={d}/>:<Loading/>)}
+    {params!==undefined && (query.error?<Problem error={query.error} retry={query.refetch}/>:d?<Dashboard data={d} hasAccounts={!!overview?.total}/>:<Loading/>)}
   </>
 }

@@ -4,7 +4,6 @@ package main
 
 import (
 	"fmt"
-	"log"
 	"os"
 	"path/filepath"
 	"sort"
@@ -70,10 +69,6 @@ func main() {
 				rows = append(rows, r)
 				failN++
 				continue
-			}
-			// refresh 后写回文件（权限问题已修复）；落盘失败必须暴露，否则重启回旧 token
-			if err := a.SaveAtomic(); err != nil {
-				log.Printf("signin %s save: %v", a.UID, err)
 			}
 		}
 

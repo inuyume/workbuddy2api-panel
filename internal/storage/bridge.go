@@ -337,6 +337,7 @@ type StoreSummary struct {
 	Bytes         int64          `json:"bytes"`
 	RequestLogs   int64          `json:"request_logs_rows"`
 	TaskRuns      int64          `json:"task_runs_rows"`
+	MediaTasks    int64          `json:"media_tasks_rows"`
 	AccountStates int64          `json:"pool_state_saved"` // 0/1：池状态是否已写入 SQLite
 	RecentMigrate *MigrateResult `json:"recent_migration,omitempty"`
 }
@@ -351,6 +352,7 @@ func (d *DB) Summary() StoreSummary {
 	s.Bytes = d.Bytes()
 	_ = d.sql.QueryRow(`SELECT COUNT(*) FROM request_logs`).Scan(&s.RequestLogs)
 	_ = d.sql.QueryRow(`SELECT COUNT(*) FROM task_runs`).Scan(&s.TaskRuns)
+	_ = d.sql.QueryRow(`SELECT COUNT(*) FROM media_tasks`).Scan(&s.MediaTasks)
 	var one int
 	if err := d.sql.QueryRow(`SELECT 1 FROM kv_blobs WHERE namespace=? LIMIT 1`, NamespacePoolState).Scan(&one); err == nil {
 		s.AccountStates = 1

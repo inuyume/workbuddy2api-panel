@@ -12,7 +12,6 @@ package server
 import (
 	"context"
 	"errors"
-	"log"
 	"net/http"
 	"strings"
 
@@ -79,6 +78,10 @@ func (h *Handler) runSearch(ctx context.Context, query string, maxResults int, m
 		if acct.NeedsRefresh(h.cfg.RefreshSkew) {
 			if rerr := h.cfg.Upstream.RefreshToken(acct); rerr != nil {
 				h.cfg.Pool.Release(acct.UID)
+				if upstream.Revoked(rerr) {
+					h.cfg.Pool.DisableRevoked(acct)
+					return nil, &searchFailure{status: 503, msg: "upstream session revoked; please sign in again"}
+				}
 				lastErr = rerr
 				var ue *upstream.Error
 				if errors.As(rerr, &ue) {
@@ -93,16 +96,11 @@ func (h *Handler) runSearch(ctx context.Context, query string, maxResults int, m
 				}
 				continue
 			}
-			if serr := acct.SaveAtomic(); serr != nil {
-				// 刷新成功但落盘失败：下次启动会拿旧 token，必须暴露。
-				log.Printf("ERR: [server] search refresh acct=%s: save auth failed: %v",
-					logfmt.Label(acct.UID, acct.Nickname), serr)
-			}
 		}
 
 		// 记账：搜索没有 chatStat，账号信息直接写进 trace，面板才能看出「这次搜索用了哪个号」。
 		if tr := requestTraceFromContext(ctx); tr != nil {
-			tr.account = logfmt.Label(acct.UID, acct.Nickname)
+			tr.account = logfmt.Label(acct.UID, acct.NicknameValue())
 		}
 		// meta 在循环外构造（会话头透传 + 轮级聚合键），此处直接复用：
 		// 同一次搜索的换号重试属于同一请求，必须复用同一组会话 ID。
@@ -112,6 +110,10 @@ func (h *Handler) runSearch(ctx context.Context, query string, maxResults int, m
 			return out, nil
 		}
 		lastErr = serr
+		if upstream.Revoked(serr) {
+			h.cfg.Pool.DisableRevoked(acct)
+			return nil, &searchFailure{status: 503, msg: "upstream session revoked; please sign in again"}
+		}
 		var ue *upstream.Error
 		if errors.As(serr, &ue) {
 			lastStatus, lastKind = ue.Status, ue.Kind

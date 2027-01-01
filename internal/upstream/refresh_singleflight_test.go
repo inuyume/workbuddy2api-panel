@@ -3,6 +3,7 @@ package upstream
 import (
 	"io"
 	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"strings"
@@ -13,6 +14,89 @@ import (
 
 	"github.com/linguo2625469/workbuddy2api-panel/internal/auth"
 )
+
+func TestRefreshDoesNotForwardCredentialOnRedirect(t *testing.T) {
+	var followed atomic.Bool
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/redirected" {
+			followed.Store(true)
+			return
+		}
+		http.Redirect(w, r, "/redirected", 307)
+	}))
+	defer srv.Close()
+	c := New()
+	c.ChatBaseCN = srv.URL
+	if err := c.RefreshToken(&auth.Auth{UID: "a", RefreshToken: "test-token"}); err == nil || followed.Load() {
+		t.Fatal("refresh was replayed after redirect")
+	}
+}
+
+func TestRefreshRequiresDurableWriteAndRetriesOnlySave(t *testing.T) {
+	fp := filepath.Join(t.TempDir(), "account.json")
+	a := &auth.Auth{UID: "uid", AccessToken: "old", RefreshToken: "r0", ExpiresAt: 1, FilePath: fp}
+	if err := a.SaveAtomic(); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Mkdir(fp+".tmp", 0700); err != nil {
+		t.Fatal(err)
+	}
+	var hits int
+	c := testClient(func(r *http.Request) (*http.Response, error) {
+		hits++
+		return jsonResp(200, `{"code":0,"data":{"accessToken":"rotated","refreshToken":"r1","expiresIn":3600}}`), nil
+	})
+	if err := c.RefreshToken(a); err == nil || a.AccessTokenValue() != "old" || !a.NeedsRefresh(0) {
+		t.Fatalf("uncommitted credential visible: %v", err)
+	}
+	if err := os.Remove(fp + ".tmp"); err != nil {
+		t.Fatal(err)
+	}
+	if err := c.RefreshToken(a); err != nil {
+		t.Fatal(err)
+	}
+	raw, err := os.ReadFile(fp)
+	if err != nil {
+		t.Fatal(err)
+	}
+	disk, err := auth.Parse(raw)
+	if err != nil || hits != 1 || a.AccessTokenValue() != "rotated" || disk.RefreshTokenValue() != "r1" || disk.ExpiryUnix() != a.ExpiryUnix() {
+		t.Fatalf("write was not retried safely: calls=%d err=%v", hits, err)
+	}
+}
+
+func TestRefreshDoesNotOverwriteReloginOrRemoval(t *testing.T) {
+	for _, replace := range []bool{true, false} {
+		fp := filepath.Join(t.TempDir(), "account.json")
+		a := &auth.Auth{UID: "uid", AccessToken: "old", RefreshToken: "r0", FilePath: fp}
+		if err := a.SaveAtomic(); err != nil {
+			t.Fatal(err)
+		}
+		c := testClient(func(r *http.Request) (*http.Response, error) {
+			if replace {
+				other := &auth.Auth{UID: "uid", AccessToken: "new-login", RefreshToken: "new-refresh", FilePath: fp}
+				if err := other.SaveAtomic(); err != nil {
+					t.Fatal(err)
+				}
+			} else if err := a.RemoveFile(); err != nil {
+				t.Fatal(err)
+			}
+			return jsonResp(200, `{"code":0,"data":{"accessToken":"late","refreshToken":"late-refresh"}}`), nil
+		})
+		if err := c.RefreshToken(a); err == nil {
+			t.Fatal("stale refresh reported success")
+		}
+		raw, err := os.ReadFile(fp)
+		if replace {
+			disk, parseErr := auth.Parse(raw)
+			if err != nil || parseErr != nil || disk.AccessTokenValue() != "new-login" {
+				t.Fatal("new login was overwritten")
+			}
+		} else if !os.IsNotExist(err) {
+			t.Fatal("removed account was resurrected")
+		}
+	}
+}
 
 // TestRefreshTokenSingleFlightPerAccount 验证同一账号并发 refresh 只打一次上游：
 // 上游对 refreshToken 反重放，第二发带已消费的 RT 会撞 12153 并把整条 RT 链作废

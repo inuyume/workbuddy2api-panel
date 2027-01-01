@@ -14,6 +14,39 @@ import (
 	"github.com/linguo2625469/workbuddy2api-panel/internal/upstream"
 )
 
+func TestAliasRoutingReplacementAndValidation(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "config.json")
+	if err := os.WriteFile(path, []byte(`{"api_key":"key","models":{"hidden":["hidden"],"aliases":{"stale":"old"}}}`), 0600); err != nil {
+		t.Fatal(err)
+	}
+	p := pool.New("")
+	live := livecfg.New(livecfg.Snapshot{})
+	up := upstream.New()
+	sch := scheduler.New(scheduler.Config{})
+	save := func(aliases string) error {
+		_, err := saveConfig([]byte(`{"models":{"aliases":`+aliases+`}}`), path, live, p, up, sch)
+		return err
+	}
+	if err := save(`{"a*":"fallback","abc*":"longest","abcd":"exact","exact":"not-recursive"}`); err != nil {
+		t.Fatal(err)
+	}
+	for name, want := range map[string]string{"stale": "stale", "a1": "fallback", "abce": "longest", "abcd": "exact", "cn:abcd": "cn:abcd", "global:abcd": "global:abcd"} {
+		if got := live.Load().ResolveAlias(name); got != want {
+			t.Fatalf("%s resolved to %s, want %s", name, got, want)
+		}
+	}
+	if err := save(`{"a*b":"bad"}`); err == nil || live.Load().ResolveAlias("abcd") != "exact" {
+		t.Fatal("invalid config applied")
+	}
+	if err := save(`{}`); err != nil {
+		t.Fatal(err)
+	}
+	disk, err := Load(path)
+	if err != nil || disk.APIKey != "key" || len(disk.Models.Hidden) != 1 || len(disk.Models.Aliases) != 0 || live.Load().ResolveAlias("abcd") != "abcd" {
+		t.Fatalf("alias deletion failed: %v", err)
+	}
+}
+
 // TestSaveConfigPromptHotReload 回归：在线修改 prompt.mode / prompt.text 必须立即写入 livecfg
 // 且 restart_required 不包含 prompt.*；从 passthrough 切到 custom 时提示词文本必须非空可用。
 func TestSaveConfigPromptHotReload(t *testing.T) {

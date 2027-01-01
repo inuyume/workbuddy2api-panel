@@ -210,39 +210,29 @@ func (s *ReqLogStore) prune() {
 	}
 	deleted, _ := res.RowsAffected()
 
-	// 体积上限：按 page_count × page_size 估算数据库占用，超过上限时按最旧优先删除约 10% 的行，
-	// 最多迭代 10 轮防极端抖动。注意 page_count 包含全库其他表，属于保守上界（宁可略早清理）。
-	for i := 0; i < 10; i++ {
-		if s.opts.MaxBytes <= 0 {
-			break
+	// 全库大小只做快速排除。达到上限时只估算日志本身（含定长字段、行头及索引），
+	// 避免视频回执、用量快照或已释放的页导致日志被连续清空。
+	var used, count, logBytes int64
+	if err := s.db.sql.QueryRowContext(ctx, `SELECT (page_count-freelist_count)*page_size FROM pragma_page_count,pragma_freelist_count,pragma_page_size`).Scan(&used); err != nil {
+		s.setErr(err)
+		return
+	}
+	if s.opts.MaxBytes > 0 && used > s.opts.MaxBytes {
+		err := s.db.sql.QueryRowContext(ctx, `SELECT count(*),coalesce(sum(128 + length(CAST((request_id||path||account||model||outcome||client_ip||user_agent) AS BLOB))),0) FROM request_logs`).Scan(&count, &logBytes)
+		if err != nil {
+			s.setErr(err)
+			return
 		}
-		var pageCount, pageSize int64
-		if err := s.db.sql.QueryRowContext(ctx, "PRAGMA page_count").Scan(&pageCount); err != nil {
-			break
-		}
-		_ = s.db.sql.QueryRowContext(ctx, "PRAGMA page_size").Scan(&pageSize)
-		totalBytes := pageCount * pageSize
-		if totalBytes <= s.opts.MaxBytes {
-			break
-		}
-		var count int64
-		if err := s.db.sql.QueryRowContext(ctx, `SELECT COUNT(*) FROM request_logs`).Scan(&count); err != nil || count == 0 {
-			break
-		}
-		cut := int64(float64(count) * 0.1)
-		if cut < 1 {
-			cut = 1
-		}
+	}
+	if logBytes > s.opts.MaxBytes && count > 0 {
+		cut := max(int64(1), count-int64(float64(count)*float64(s.opts.MaxBytes)/float64(logBytes)*0.95))
 		r, err := s.db.sql.ExecContext(ctx, `DELETE FROM request_logs WHERE id IN (SELECT id FROM request_logs ORDER BY time_ms ASC, id ASC LIMIT ?)`, cut)
 		if err != nil {
 			s.setErr(err)
-			break
+			return
 		}
 		n, _ := r.RowsAffected()
 		deleted += n
-		if n == 0 {
-			break
-		}
 	}
 	if deleted > 0 {
 		// 增量回收空闲页，避免删完数据文件仍只增不减。

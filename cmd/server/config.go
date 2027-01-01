@@ -178,7 +178,8 @@ type Config struct {
 		// Hidden 不对外暴露的模型黑名单。裸名=两域都藏；"cn:xxx"/"global:xxx"=只藏该域。
 		// 生效点：GET /v1/models 列表过滤 + POST /v1/chat/completions 点名拒绝。
 		// 面板保存后经 livecfg 热生效，无需重启。
-		Hidden []string `json:"hidden"`
+		Hidden  []string          `json:"hidden"`
+		Aliases map[string]string `json:"aliases"`
 	} `json:"models"`
 
 	Prompt struct {
@@ -502,6 +503,12 @@ func (c *Config) normalize() error {
 	var err error
 	if c.Pool.Strategy, err = c.Pool.Strategy.Normalize(); err != nil {
 		return fmt.Errorf("pool.strategy: %w", err)
+	}
+	for name, target := range c.Models.Aliases {
+		if name == "" || strings.ContainsAny(strings.TrimSuffix(name, "*"), "*:= \t\n\r") ||
+			target == "" || strings.ContainsAny(target, "*= \t\n\r") || strings.HasSuffix(target, ":") {
+			return fmt.Errorf("models.aliases: 无效映射 %q → %q，来源仅支持裸名或末尾 *，目标需指定模型", name, target)
+		}
 	}
 	if c.Panel.PackageDetailLimit <= 0 {
 		c.Panel.PackageDetailLimit = 5

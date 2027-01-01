@@ -68,7 +68,7 @@ function Navigation({overview,close}:{overview?:Overview; close?:()=>void}) {
     </Link>)}</nav>
     <div className="nav-status"><div className="flex items-center gap-2"><Activity aria-hidden className="size-4"/>网关状态</div>
       <div className="note">{overview ? `运行 ${duration(overview.uptime_sec)} ` : '连接中…'}</div>
-      <div className="note">{overview?.redis_mode==='upstash'?'Redis 镜像':'本地内存'} <span className="float-right">{overview?.version && `v${overview.version}`}</span></div>
+      <div className="note">{overview?.redis_mode==='upstash'?'SQLite + Redis':'SQLite'} <span className="float-right">{overview?.version && `v${overview.version}`}</span></div>
     </div>
   </div>
 }

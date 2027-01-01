@@ -76,6 +76,10 @@ type Config struct {
 // Scheduler 调度器。
 type Scheduler struct {
 	cfg Config
+	// A manual run and a timer for the same task share a single execution slot.
+	running    [taskGrowth + 1]sync.Mutex
+	balanceMu  sync.Mutex
+	balanceRun *balanceRun
 
 	// mu/adoptTried 领养当日失败记录：uid → 自然日（CST）。门槛未达的账号当日不再重试，
 	// 避免同日多趟对上游重试轰炸；进程重启即清零（无需持久化）。
@@ -486,10 +490,14 @@ func sleepCtx(ctx context.Context, d time.Duration) bool {
 // 末尾追加连登管家（streak.go）：可兑换档位自动兑换 + 抽奖次数自动抽完——
 // 连登兑换按天数解锁，挂在每日签到后即「到天数那天自动完成兑换→抽奖闭环」。
 func (s *Scheduler) RunCheckinNow() {
+	if !s.running[taskCheckin].TryLock() {
+		return
+	}
+	defer s.running[taskCheckin].Unlock()
 	expiringSoon := s.ExpiringSoonWindow()
 	includeDisabled := s.includeDisabledInTasks()
 	for _, st := range s.cfg.Pool.List() {
-		if st.Disabled && !includeDisabled {
+		if st.SkipMaintenance(includeDisabled) {
 			continue
 		}
 		a := s.cfg.Pool.AuthByUID(st.UID)
@@ -508,6 +516,11 @@ func (s *Scheduler) RunCheckinNow() {
 		// credit_floor 判定与面板额度展示的唯一数据源）。
 		if !a.IsEnterprise() {
 			if err := s.cfg.Upstream.DailyCheckin(a); err != nil {
+				if upstream.Revoked(err) {
+					s.cfg.Pool.DisableRevoked(a)
+					s.observeRun("checkin", st.UID, st.Nickname, "failed", "session revoked")
+					continue
+				}
 				if upstream.IsAlreadyCheckin(err) {
 					s.cfg.Pool.NoteCheckinDone(st.UID)
 					s.observeRun("checkin", st.UID, st.Nickname, "skipped", "already checked in today")
@@ -526,6 +539,9 @@ func (s *Scheduler) RunCheckinNow() {
 		// 按自然日聚合的全部批次（首页快照与「检查」共用同一口径）。
 		remain, total, expiring, earliestAt, earliestRemaining, buckets, err := s.cfg.Upstream.UserResourceSnapshot(a, expiringSoon)
 		if err != nil {
+			if upstream.Revoked(err) {
+				s.cfg.Pool.DisableRevoked(a)
+			}
 			log.Printf("user-resource %s: %v", logfmt.Label(st.UID, st.Nickname), err)
 			continue
 		}
@@ -557,10 +573,14 @@ func (s *Scheduler) RunActivityNow() {
 
 // runActivity 活跃上报遍历，随 ctx 取消立即退出。
 func (s *Scheduler) runActivity(ctx context.Context) {
+	if !s.running[taskActivity].TryLock() {
+		return
+	}
+	defer s.running[taskActivity].Unlock()
 	first := true
 	includeDisabled := s.includeDisabledInTasks()
 	for _, st := range s.cfg.Pool.List() {
-		if st.Disabled && !includeDisabled {
+		if st.SkipMaintenance(includeDisabled) {
 			continue
 		}
 		a := s.cfg.Pool.AuthByUID(st.UID)
@@ -589,6 +609,9 @@ func (s *Scheduler) runActivity(ctx context.Context) {
 		first = false
 		cid := fmt.Sprintf("wb2api-%d", time.Now().UnixMilli())
 		if err := s.cfg.Upstream.ReportChatActivity(a, cid, ""); err != nil {
+			if upstream.Revoked(err) {
+				s.cfg.Pool.DisableRevoked(a)
+			}
 			s.observeRun("activity", a.UID, a.Nickname, "failed", err.Error())
 			log.Printf("activity %s: %v", logfmt.Label(a.UID, a.Nickname), err)
 			continue
@@ -627,33 +650,61 @@ func (s *Scheduler) checkActivityStreak(a *auth.Auth) bool {
 // 连续 sessionDeadThreshold 次（3 次）才禁用（P0-1：13 个 disabled 号全是历史误判）。
 // 刷新成功 → ClearSessionDead 清计数（错误判定的账号有复活路径）。
 func (s *Scheduler) RunKeepaliveNow() {
+	if !s.running[taskKeepalive].TryLock() {
+		return
+	}
+	defer s.running[taskKeepalive].Unlock()
 	includeDisabled := s.includeDisabledInTasks()
 	for _, st := range s.cfg.Pool.List() {
-		if st.Disabled && !includeDisabled {
+		if st.SkipMaintenance(includeDisabled) {
 			continue
 		}
 		a := s.cfg.Pool.AuthByUID(st.UID)
 		if a == nil || a.RefreshTokenValue() == "" {
 			continue
 		}
-		if err := s.cfg.Upstream.RefreshToken(a); err != nil {
-			s.observeRun("keepalive", st.UID, st.Nickname, "failed", err.Error())
-			log.Printf("keepalive %s: %v", logfmt.Label(st.UID, st.Nickname), err)
-			var ue *upstream.Error
-			if errors.As(err, &ue) && ue.Kind == upstream.ErrSessionDead && !st.Disabled {
-				if s.cfg.Pool.NoteSessionDead(st.UID) {
-					s.observeRun("keepalive", st.UID, st.Nickname, "failed", "session dead threshold reached, account disabled")
-					log.Printf("keepalive %s: 连续 %d 次 12153 session dead — 禁用", logfmt.Label(st.UID, st.Nickname), pool.SessionDeadThreshold())
-				}
-			}
-			continue
-		}
-		s.observeRun("keepalive", st.UID, st.Nickname, "success", "token refreshed")
-		s.cfg.Pool.ClearSessionDead(st.UID) // 刷新成功清误判计数，失败不该累计
-		if err := a.SaveAtomic(); err != nil {
-			log.Printf("keepalive %s save: %v", logfmt.Label(st.UID, st.Nickname), err)
-		}
+		s.refreshAccount(a, st)
 	}
+}
+
+// RefreshAccount is the panel's one-account counterpart of the keepalive job.
+func (s *Scheduler) RefreshAccount(uid string) error {
+	a := s.cfg.Pool.AuthByUID(uid)
+	st, ok := s.cfg.Pool.Status(uid)
+	if a == nil || !ok || a.Retired() || st.NeedsLogin || a.RefreshTokenValue() == "" {
+		return errors.New("没有可用的刷新凭证，请重新登录")
+	}
+	return s.refreshAccount(a, st)
+}
+
+func (s *Scheduler) refreshAccount(a *auth.Auth, st pool.Status) error {
+	if err := s.cfg.Upstream.RefreshToken(a); err != nil {
+		if upstream.Revoked(err) {
+			s.cfg.Pool.DisableRevoked(a)
+		}
+		msg := "刷新失败，请检查网络和凭证文件写入权限"
+		var ue *upstream.Error
+		if errors.As(err, &ue) {
+			msg = "刷新失败：" + ue.Kind.String()
+		}
+		if upstream.Revoked(err) {
+			msg = "授权已撤销，请重新登录"
+		}
+		if ue != nil && ue.Kind == upstream.ErrSessionDead && !st.Disabled && !a.Retired() {
+			if s.cfg.Pool.NoteSessionDead(st.UID) {
+				msg = fmt.Sprintf("连续 %d 次 12153，已禁用，请重新登录", pool.SessionDeadThreshold())
+			}
+		}
+		s.observeRun("keepalive", st.UID, st.Nickname, "failed", msg)
+		log.Printf("keepalive %s: %s", logfmt.Label(st.UID, st.Nickname), msg)
+		return errors.New(msg)
+	}
+	if a.Retired() {
+		return errors.New("凭证已更换，请刷新页面")
+	}
+	s.observeRun("keepalive", st.UID, st.Nickname, "success", "token refreshed")
+	s.cfg.Pool.ClearSessionDead(st.UID) // 刷新成功清误判计数，失败不该累计
+	return nil
 }
 
 // poolExpiryBuckets 把 upstream 的按日到期批次转换为 pool 结构。两个包字段同构，
@@ -669,32 +720,65 @@ func poolExpiryBuckets(in []upstream.ExpiryBucket) []pool.ExpiryBucket {
 	return out
 }
 
-// RunBalanceRefreshNow 并发查询余额并更新池内 credits。
+type balanceRun struct {
+	done   chan struct{}
+	failed int
+}
+
+// RunBalanceRefreshNow 并发查询余额并更新池内 credits。同一轮的并发调用等待同一份结果。
 // 账号范围：默认跳过禁用账号；schedule.include_disabled_in_tasks 打开时一并刷新
 // （轮换用法下据此判断下一个该启用谁）。注意 ReenableIfCredits 对 disabled 是
 // no-op，所以本开关**不会**导致禁用号被自动解冻——它只让已有账号的积分保持新鲜。
 // 解冻语义与签到一致（ReenableIfCredits：余额 > 0 的冷却账号自动解冻），
 // 但不做签到、不刷新 token——只让"积分"这个观测量保持新鲜。
 // 供两类入口复用：后台周期任务（StartBalanceRefresh）与面板手动全量刷新。
-func (s *Scheduler) RunBalanceRefreshNow() {
+func (s *Scheduler) RunBalanceRefreshNow() int {
+	s.balanceMu.Lock()
+	if run := s.balanceRun; run != nil {
+		s.balanceMu.Unlock()
+		<-run.done
+		return run.failed
+	}
+	run := &balanceRun{done: make(chan struct{})}
+	s.balanceRun = run
+	s.balanceMu.Unlock()
+	defer func() { s.balanceMu.Lock(); s.balanceRun = nil; close(run.done); s.balanceMu.Unlock() }()
+	var failed atomic.Int64
+	sem := make(chan struct{}, 4)
 	var wg sync.WaitGroup
 	expiringSoon := s.ExpiringSoonWindow()
 	includeDisabled := s.includeDisabledInTasks()
 	for _, st := range s.cfg.Pool.List() {
-		if st.Disabled && !includeDisabled {
+		if st.SkipMaintenance(includeDisabled) {
 			continue
 		}
 		a := s.cfg.Pool.AuthByUID(st.UID)
 		if a == nil {
 			continue
 		}
+		sem <- struct{}{}
 		wg.Add(1)
 		go func(a *auth.Auth, uid string) {
 			defer wg.Done()
+			defer func() { <-sem }()
+			if a.Retired() {
+				return
+			}
 			remain, total, expiring, earliestAt, earliestRemaining, buckets, err := s.cfg.Upstream.UserResourceSnapshot(a, expiringSoon)
 			if err != nil {
-				log.Printf("balance %s: %v", logfmt.Label(uid, a.Nickname), err)
+				failed.Add(1)
+				if upstream.Revoked(err) {
+					s.cfg.Pool.DisableRevoked(a)
+				}
+				s.observeRun("balance", uid, a.NicknameValue(), "failed", "余额查询失败，保留上次快照")
+				log.Printf("balance %s: %v", logfmt.Label(uid, a.NicknameValue()), err)
 				return
+			}
+			if a.Retired() {
+				return
+			}
+			if expiringSoon != s.ExpiringSoonWindow() {
+				expiring = 0
 			}
 			s.cfg.Pool.ReenableIfCredits(uid, remain, total)
 			s.cfg.Pool.SetCreditsSnapshot(uid, pool.CreditsSnapshot{
@@ -708,23 +792,24 @@ func (s *Scheduler) RunBalanceRefreshNow() {
 		}(a, st.UID)
 	}
 	wg.Wait()
+	run.failed = int(failed.Load())
 	s.lastBalanceRefresh.Store(time.Now().UnixNano())
+	return run.failed
 }
 
 // StartBalanceRefresh 后台周期性余额刷新（独立 ticker goroutine，ctx 取消即停）。
-// interval<=0 不启动（schedule.balance_refresh_enabled=false 时 main 不调用即可）。
+// interval<=0 时挂起，允许面板在启动后首次打开任务。
 // 独立于 Run 的小时制排程：余额是分钟级观测量，不值得为它扩展 nextFire 的粒度。
 // 运行期可用 SetBalanceInterval 热改间隔（下一轮生效）。
 func (s *Scheduler) StartBalanceRefresh(ctx context.Context, interval time.Duration) {
-	if interval <= 0 {
-		return
-	}
-	s.balanceInterval.Store(int64(interval))
+	s.balanceInterval.Store(max(0, int64(interval)))
 	go func() {
 		// 启动即刷一轮：进程重启（含升级到带按日批次的版本）后旧 state 可能没有
 		// credits_expiry_buckets；不等第一个 ticker，首页快照就能拿到与「检查」
 		// 同口径的完整数据，避免升级后前 5 分钟仍显示旧口径。
-		s.RunBalanceRefreshNow()
+		if interval > 0 && ctx.Err() == nil {
+			s.RunBalanceRefreshNow()
+		}
 		var logged time.Duration
 		for {
 			cur := time.Duration(s.balanceInterval.Load())
@@ -738,6 +823,9 @@ func (s *Scheduler) StartBalanceRefresh(ctx context.Context, interval time.Durat
 				case <-ctx.Done():
 					return
 				case <-s.rearmBalance:
+					if s.BalanceInterval() > 0 && ctx.Err() == nil {
+						s.RunBalanceRefreshNow()
+					}
 					continue
 				}
 			}
@@ -756,17 +844,13 @@ func (s *Scheduler) StartBalanceRefresh(ctx context.Context, interval time.Durat
 }
 
 // StartTaskSweep 后台周期性任务补领清扫（独立 ticker goroutine，ctx 取消即停）。
-// 与 StartBalanceRefresh 同款结构；interval<=0 不启动（面板关闭开关时 main 不
-// 调用即可），运行期可用 SetTaskSweepInterval 热改间隔（下一轮生效）。
+// 与 StartBalanceRefresh 同款结构；interval<=0 时挂起，运行期可热启用。
 //
 // 与成长队列（GrowthHook，小时制）的区别：队列执行的是**行为链路**（真实对话、
 // 事件上报）成本高；清扫只做 accept/claim 两条幂等读改请求，分钟级跑也几乎零
 // 负担，却能补上「达标的任务没人领奖」这条长期缺失的链路（issue #174）。
 func (s *Scheduler) StartTaskSweep(ctx context.Context, interval time.Duration) {
-	if interval <= 0 {
-		return
-	}
-	s.sweepInterval.Store(int64(interval))
+	s.sweepInterval.Store(max(0, int64(interval)))
 	go func() {
 		var logged time.Duration
 		for {

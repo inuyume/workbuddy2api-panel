@@ -8,6 +8,17 @@ import (
 	"time"
 )
 
+func TestMediaWithoutTokensDoesNotInflateChatUnitPrice(t *testing.T) {
+	r := New("")
+	now := time.Now()
+	r.Add(now, "cn", "a", "chat", Delta{TotalTokens: 1000, HasTotal: true, Credit: 2, HasCredit: true}, true)
+	r.Add(now, "cn", "a", "image", Delta{Credit: 15, HasCredit: true}, true)
+	s := r.Snapshot(0, nil)
+	if s.Totals.Credits != 17 || s.Totals.CreditsPer1MTokens != 2000 || s.CreditByAccount[0].CreditsPer1MTokens != 2000 {
+		t.Fatalf("mixed units: %+v", s)
+	}
+}
+
 // 成功/失败尝试计数、total 的 pt+ct 兜底口径、按域/账号聚合。
 func TestAddAndTotals(t *testing.T) {
 	r := New("")

@@ -83,6 +83,23 @@ func newChatStat(now time.Time, body []byte, stream bool) *chatStat {
 	return &chatStat{start: now, model: parseModelFromBody(body), mode: mode, toks: -1}
 }
 
+// A hosted tool may involve several upstream turns, but is still a single
+// inbound request. Keep the initial first-byte latency and sum actual usage.
+func (s *chatStat) includePrevious(prev *chatStat) {
+	s.attempts += prev.attempts
+	s.promptTokens += prev.promptTokens
+	s.completionTokens += prev.completionTokens
+	s.totalTokens += prev.totalTokens
+	s.cacheHit += prev.cacheHit
+	s.cacheMiss += prev.cacheMiss
+	s.hasCache = s.hasCache || prev.hasCache
+	s.credit += prev.credit
+	s.hasCredit = s.hasCredit || prev.hasCredit
+	if prev.ttfb > 0 {
+		s.ttfb = prev.ttfb
+	}
+}
+
 // done 幂等落一行表格日志。
 func (s *chatStat) done() {
 	if s.logged {
@@ -152,10 +169,10 @@ func (s *chatStatsReader) Usage() pool.TokenUsageDelta {
 // parseSSELine 解析一行 "data: {...}"：首帧记 TTFB，含 usage 时采信精确 completion_tokens。
 func (s *chatStatsReader) parseSSELine(line string) {
 	line = strings.TrimRight(line, "\r\n")
-	if !strings.HasPrefix(line, "data: ") {
+	if !strings.HasPrefix(line, "data:") {
 		return
 	}
-	payload := strings.TrimPrefix(line, "data: ")
+	payload := strings.TrimSpace(line[len("data:"):])
 	if payload == "[DONE]" {
 		return
 	}
@@ -172,16 +189,19 @@ func (s *chatStatsReader) parseSSELine(line string) {
 			Credit               *float64 `json:"credit"`
 			PromptCacheHitTokens *int     `json:"prompt_cache_hit_tokens"`
 			PromptCacheMissTok   *int     `json:"prompt_cache_miss_tokens"`
+			Details              struct {
+				CachedTokens int `json:"cached_tokens"`
+			} `json:"prompt_tokens_details"`
 		} `json:"usage"`
 	}
-	if json.Unmarshal([]byte(payload), &chunk) != nil || chunk.Usage == nil {
-		if json.Unmarshal([]byte(payload), &chunk) == nil && len(chunk.Error) > 0 {
-			s.errorFrame = true
-		}
+	if json.Unmarshal([]byte(payload), &chunk) != nil {
 		return
 	}
-	if len(chunk.Error) > 0 {
+	if len(chunk.Error) > 0 && string(chunk.Error) != "null" {
 		s.errorFrame = true
+	}
+	if chunk.Usage == nil {
+		return
 	}
 	if chunk.Usage.PromptTokens != nil {
 		s.hasPromptTokens = true
@@ -202,6 +222,9 @@ func (s *chatStatsReader) parseSSELine(line string) {
 	if chunk.Usage.PromptCacheHitTokens != nil {
 		s.hasCacheHit = true
 		s.cacheHit = *chunk.Usage.PromptCacheHitTokens
+	}
+	if n := chunk.Usage.Details.CachedTokens; n > 0 {
+		s.cacheHit, s.hasCacheHit = n, true
 	}
 	if chunk.Usage.PromptCacheMissTok != nil {
 		s.hasCacheMiss = true
@@ -379,7 +402,7 @@ type requestTrace struct {
 	// model 非 chat 路径的模型标识（搜索写 "WorkBuddy搜索工具"）。chat 路径由
 	// chatStat.model 覆盖，二者不会同时生效。
 	model string
-	stat    *chatStat
+	stat  *chatStat
 	// 调用来源，进入 handler 时一次性采集（见 ServeHTTP / captureClientInfo）。
 	clientIP  string
 	userAgent string

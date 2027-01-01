@@ -1,6 +1,7 @@
 package storage
 
 import (
+	"context"
 	"encoding/json"
 	"os"
 	"path/filepath"
@@ -12,6 +13,51 @@ import (
 	"github.com/linguo2625469/workbuddy2api-panel/internal/pool"
 	"github.com/linguo2625469/workbuddy2api-panel/internal/reqlog"
 )
+
+func TestUpgradeV1KeepsExistingDataAndSeparateLogBudget(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "workbuddy.db")
+	d, err := Open(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err = d.SetMeta("legacy_files_migrated_v1", "yes"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err = d.sql.Exec(`DROP TABLE media_tasks; PRAGMA user_version=1`); err != nil {
+		t.Fatal(err)
+	}
+	d.Close()
+	d, err = Open(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer d.Close()
+	var version int
+	if err = d.sql.QueryRow(`PRAGMA user_version`).Scan(&version); err != nil || version != SchemaVersion {
+		t.Fatalf("user_version=%v: %v", version, err)
+	}
+	if v, ok, err := d.GetMeta("legacy_files_migrated_v1"); err != nil || !ok || v != "yes" {
+		t.Fatalf("lost migration flag %q %v", v, err)
+	}
+	task := VideoTask{ID: "job", UID: "one", Model: "cn:video", Status: "queued", Result: json.RawMessage(`{"data":"` + strings.Repeat("x", 8192) + `"}`)}
+	if err = d.CreateVideo(context.Background(), task); err != nil {
+		t.Fatal(err)
+	}
+	archive := NewReqLogStore(d, ReqLogOptions{Enabled: true, MaxBytes: 2048})
+	archive.Enqueue(reqlog.Event{Time: time.Now(), RequestID: "current"})
+	archive.Enqueue(reqlog.Event{Time: time.Now().Add(-8 * 24 * time.Hour), RequestID: "obsolete"})
+	archive.Close()
+	archive.prune()
+	if s := archive.Stats(); s.LastError != "" {
+		t.Fatal(s.LastError)
+	}
+	if got, err := archive.Read(10, reqlog.Filter{}); err != nil || len(got) != 1 || got[0].RequestID != "current" {
+		t.Fatalf("unrelated data consumed log budget: %+v %v", got, err)
+	}
+	if d.Summary().MediaTasks != 1 {
+		t.Fatal("lost media task")
+	}
+}
 
 func TestSQLiteKVAndSummary(t *testing.T) {
 	d, err := Open(filepath.Join(t.TempDir(), "sub", "test.db"))

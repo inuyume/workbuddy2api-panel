@@ -27,27 +27,16 @@ func (p *Pool) SetNickname(uid, nickname string) bool {
 	if uid == "" || nickname == "" {
 		return false
 	}
-	p.mu.RLock()
-	e, ok := p.byUID[uid]
-	p.mu.RUnlock()
-	if !ok {
+	a := p.AuthByUID(uid)
+	if a == nil {
 		return false
 	}
-	a := e.a
-	a.Lock()
-	changed := a.Nickname != nickname
-	if changed {
-		a.Nickname = nickname
-	}
-	a.Unlock()
-	if !changed {
-		return false
-	}
-	if err := a.SaveAtomic(); err != nil {
+	changed, err := a.SaveNickname(nickname)
+	if err != nil {
 		log.Printf("WARN: [pool] nickname save %s: %v", uid, err)
 		return false
 	}
-	return true
+	return changed
 }
 
 // NoteCheckinDone 标记账号今日已签到（签到成功与上游"今天已签到"幂等拒绝均算）。
@@ -190,7 +179,7 @@ func (p *Pool) ClearExpiringSnapshots() {
 func (p *Pool) Cooldown(uid string, kind CoolKind, d time.Duration, reason string) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
-	if e, ok := p.byUID[uid]; ok {
+	if e, ok := p.byUID[uid]; ok && !e.a.Retired() {
 		e.until = time.Now().Add(d)
 		e.coolKind = kind
 		e.reason = reason
@@ -216,7 +205,7 @@ func (p *Pool) Cooldown(uid string, kind CoolKind, d time.Duration, reason strin
 func (p *Pool) CooldownSoftForModel(uid string, base time.Duration, resetAt time.Time, model, reason string) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
-	if e, ok := p.byUID[uid]; ok {
+	if e, ok := p.byUID[uid]; ok && !e.a.Retired() {
 		now := time.Now()
 		if !resetAt.IsZero() {
 			// 有上游重置时间：冷却截止 = min(resetAt, now+softRateMax)，不做指数放大。
@@ -450,7 +439,7 @@ func (p *Pool) ModelBlockedForRealm(model, realm string) ModelBlockStatus {
 func (p *Pool) CooldownSoftRate(uid string, base time.Duration, resetAt time.Time, reason string) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
-	if e, ok := p.byUID[uid]; ok {
+	if e, ok := p.byUID[uid]; ok && !e.a.Retired() {
 		now := time.Now()
 		if !resetAt.IsZero() {
 			e.until = p.cappedSoftUntilLocked(now, resetAt)

@@ -13,6 +13,7 @@ import (
 
 // getConfig 返回当前配置文件内容与路径（前端按 schema 渲染表单）。
 func (p *Panel) getConfig(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Cache-Control", "no-store")
 	if p.cfg.LoadConfig == nil {
 		writeErr(w, http.StatusNotImplemented, "config api not available")
 		return
@@ -36,7 +37,7 @@ func (p *Panel) saveConfig(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusNotImplemented, "config api not available")
 		return
 	}
-	raw, err := io.ReadAll(io.LimitReader(r.Body, 1<<20))
+	raw, err := io.ReadAll(http.MaxBytesReader(w, r.Body, 1<<20))
 	if err != nil {
 		writeErr(w, http.StatusBadRequest, "read body: "+err.Error())
 		return

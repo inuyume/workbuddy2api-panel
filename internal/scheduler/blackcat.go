@@ -20,6 +20,10 @@ var nowForNightWindow = time.Now
 // RunBlackcatNow 对所有可用账号执行夜猫子对话补足（窗口外跳过）。
 // 由 blackcat_hours 排程（默认 [23]）触发；执行前二次校验 InNightWindow。
 func (s *Scheduler) RunBlackcatNow() {
+	if !s.running[taskBlackcat].TryLock() {
+		return
+	}
+	defer s.running[taskBlackcat].Unlock()
 	if !upstream.InNightWindow(nowForNightWindow()) {
 		log.Printf("blackcat: 当前不在 23:00–08:00 计数窗口，跳过")
 		return
@@ -49,7 +53,11 @@ func (s *Scheduler) RunBlackcatNow() {
 		if need <= 0 {
 			continue
 		}
+		if !s.cfg.Pool.Acquire(a.UID) {
+			continue
+		}
 		ok, err := s.cfg.Upstream.RunNightChats(a, int(need))
+		s.cfg.Pool.Release(a.UID)
 		if err != nil {
 			log.Printf("blackcat %s: %d/%d 完成，中断: %v", logfmt.Label(a.UID, a.Nickname), ok, need, err)
 			continue

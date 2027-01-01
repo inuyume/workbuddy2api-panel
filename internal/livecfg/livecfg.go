@@ -21,6 +21,7 @@ type Snapshot struct {
 	SanitizeFingerprints bool                // 出站请求体指纹脱敏
 	RecordClientInfo     bool                // 请求日志是否记录调用来源（客户端 IP / UA）
 	HiddenModels         map[string]struct{} // 精确隐藏的模型 id（已归一化为 "cn:x"/"global:x" 全量形式）；nil = 不隐藏
+	ModelAliases         map[string]string   // 只读；精确匹配优先，其次匹配最长前缀
 	// GlobalEnabled global realm 路由开关（config global.enabled）。指针而非裸 bool：
 	// 区分「本快照未设置（nil → 回退静态装配值）」与「显式关闭（false）」。
 	GlobalEnabled *bool
@@ -28,6 +29,23 @@ type Snapshot struct {
 	PromptMode string
 	// PromptText custom/append 模式注入的提示词文本；PromptMode 非空时即本快照的权威值。
 	PromptText string
+}
+
+// ResolveAlias 只做一次替换，避免循环映射。显式地区前缀始终由调用方决定。
+func (s Snapshot) ResolveAlias(name string) string {
+	if strings.HasPrefix(name, "cn:") || strings.HasPrefix(name, "global:") || name == "" {
+		return name
+	}
+	if target := s.ModelAliases[name]; target != "" {
+		return target
+	}
+	longest, result := -1, name
+	for pattern, target := range s.ModelAliases {
+		if prefix, ok := strings.CutSuffix(pattern, "*"); ok && len(prefix) > longest && strings.HasPrefix(name, prefix) {
+			longest, result = len(prefix), target
+		}
+	}
+	return result
 }
 
 // Holder 原子持有当前快照。

@@ -28,6 +28,16 @@ func IsEmptyStreamError(err error) bool { return errors.Is(err, errEmptyStream) 
 // 分片/半行由 bufio.Reader.ReadString 处理；遇到 "data: [DONE]" 结束。
 // tool_calls 以流式 delta 到达（按 index 合并：首片带 id/type/name，后续只带 arguments 片段）。
 func Aggregate(r io.Reader) (map[string]any, error) {
+	return aggregate(r, false)
+}
+
+// AggregateComplete is used by adapters which can execute a server tool. A
+// partial stream ending at an arbitrary byte boundary cannot authorize a call.
+func AggregateComplete(r io.Reader) (map[string]any, error) {
+	return aggregate(r, true)
+}
+
+func aggregate(r io.Reader, strict bool) (map[string]any, error) {
 	br := bufio.NewReaderSize(r, 64*1024)
 	var (
 		id, model     string
@@ -40,6 +50,7 @@ func Aggregate(r io.Reader) (map[string]any, error) {
 		gotAnyContent bool
 		validEvents   int
 		sawDone       bool // 上游显式发过 data: [DONE]（正常收尾）
+		sawFinish     bool
 		toolCalls     = map[int]map[string]any{}
 		toolOrder     []int
 		// toolSeq 缺 index 的 tool_call 的分配序号源：跨帧延续「最近分配」槽位，
@@ -145,15 +156,18 @@ func Aggregate(r io.Reader) (map[string]any, error) {
 			return nil, err
 		}
 		line = strings.TrimRight(line, "\r\n")
-		if strings.HasPrefix(line, "data: ") {
-			payload := strings.TrimPrefix(line, "data: ")
+		if strings.HasPrefix(line, "data:") {
+			payload := strings.TrimSpace(line[len("data:"):])
 			if payload == "[DONE]" {
 				// 上游显式结束：停止读取，DONE 之后的任何数据一律忽略。
 				sawDone = true
 				break
 			} else {
 				var chunk map[string]any
-				if json.Unmarshal([]byte(payload), &chunk) == nil {
+				if json.Unmarshal([]byte(payload), &chunk) == nil && chunk != nil {
+					if chunk["error"] != nil {
+						return nil, &Error{Kind: FrameKind(payload), Status: http.StatusBadGateway, Msg: payload}
+					}
 					// 有效事件计数：仅 JSON 解析成功的数据帧计入（解析失败沿用静默 continue）。
 					validEvents++
 					if v, ok := chunk["id"].(string); ok && id == "" {
@@ -176,6 +190,7 @@ func Aggregate(r io.Reader) (map[string]any, error) {
 							}
 							if fr, ok := c["finish_reason"].(string); ok && fr != "" {
 								finishReason = fr
+								sawFinish = true
 							}
 							if delta, ok := c["delta"].(map[string]any); ok {
 								if r2, ok := delta["role"].(string); ok && r2 != "" {
@@ -200,6 +215,8 @@ func Aggregate(r io.Reader) (map[string]any, error) {
 							}
 						}
 					}
+				} else if strict {
+					return nil, errors.New("invalid upstream stream event")
 				}
 			}
 		}
@@ -211,6 +228,9 @@ func Aggregate(r io.Reader) (map[string]any, error) {
 		// 上游返回 200 但没有任何有效数据事件（空流/只有 [DONE]/只有注释行）：
 		// 不再合成空 content 的假成功响应，直接报错，由 handler 映射为 502 upstream_parse。
 		return nil, errEmptyStream
+	}
+	if strict && !sawDone && !sawFinish {
+		return nil, io.ErrUnexpectedEOF
 	}
 	if id == "" {
 		id = fmt.Sprintf("chatcmpl-%d", time.Now().UnixNano())
@@ -485,6 +505,13 @@ type StreamOption func(*streamOptions)
 type streamOptions struct {
 	onErrorFrame func(payload string)
 	markup       *MarkupRepair
+	onChunk      func(map[string]any) error
+}
+
+// WithChunkSink sends normalized Chat events to another protocol encoder.
+// The caller owns its error and terminal events, including flushing them.
+func WithChunkSink(fn func(map[string]any) error) StreamOption {
+	return func(o *streamOptions) { o.onChunk = fn }
 }
 
 // WithMarkupRepair 注册「模型原生工具调用标记」修复器（见 dsml.go）。
@@ -518,11 +545,13 @@ func StreamHint(w http.ResponseWriter, r io.Reader, hintFn func(string) string, 
 			f(&o)
 		}
 	}
-	h := w.Header()
-	h.Set("Content-Type", "text/event-stream")
-	h.Set("Cache-Control", "no-cache")
-	h.Set("Connection", "keep-alive")
-	h.Set("X-Accel-Buffering", "no")
+	if o.onChunk == nil {
+		h := w.Header()
+		h.Set("Content-Type", "text/event-stream")
+		h.Set("Cache-Control", "no-cache")
+		h.Set("Connection", "keep-alive")
+		h.Set("X-Accel-Buffering", "no")
+	}
 	fl, _ := w.(http.Flusher)
 
 	// toolCallSeen 跨帧记录 delta.tool_calls 里已发过首片的 index，
@@ -561,6 +590,9 @@ func StreamHint(w http.ResponseWriter, r io.Reader, hintFn func(string) string, 
 	// （error 对象上加一个键，message/code/requestId 等原文不动；hintFn 为
 	// nil / 空串 / 非 JSON 帧 → 原样写出，零改写）。
 	writeRaw := func(payload string) error {
+		if o.onChunk != nil {
+			return nil // error frames go to onErrorFrame, never mix SSE dialects
+		}
 		if hint := frameGatewayHint(hintFn, payload); hint != "" {
 			payload = attachHintToErrorFrame(payload, hint)
 		}
@@ -573,7 +605,9 @@ func StreamHint(w http.ResponseWriter, r io.Reader, hintFn func(string) string, 
 	// fallback 是规范化失败时的兜底原文（与修复前「marshal 失败即原样透传」一致）。
 	writeChunk := func(obj map[string]any, fallback string) error {
 		// 先按 index 收敛 tool_calls name（每 index 仅首片保留，后续分片删 name 键），再规范化透传。
-		stripToolCallNames(obj, toolCallSeen)
+		if o.onChunk == nil {
+			stripToolCallNames(obj, toolCallSeen)
+		}
 		// id 续传：首帧非空真实 id 缓存；后续帧缺 id / 空 id 一律用缓存值，
 		// 有自己 id 的帧保持原样（不同流分裂的帧允许各自 id）。
 		if firstID == "" {
@@ -605,7 +639,11 @@ func StreamHint(w http.ResponseWriter, r io.Reader, hintFn func(string) string, 
 				}
 			}
 		}
-		raw, err := json.Marshal(normalizeFrame(obj))
+		chunk := normalizeFrame(obj)
+		if o.onChunk != nil {
+			return o.onChunk(chunk)
+		}
+		raw, err := json.Marshal(chunk)
 		if err != nil {
 			return writeSSE(fallback)
 		}
@@ -676,9 +714,13 @@ func StreamHint(w http.ResponseWriter, r io.Reader, hintFn func(string) string, 
 
 	// writeFrame 把 payload 按规范白名单重建后以 data: 帧写出并 flush。
 	// 仅 JSON 解析成功时计数记为一次有效转发（JSON 解析失败照常降级原样写出，但不计数）。
+	ended, failed := false, false
 	writeFrame := func(payload string) (int, error) {
 		var obj map[string]any
-		if json.Unmarshal([]byte(payload), &obj) != nil {
+		if json.Unmarshal([]byte(payload), &obj) != nil || obj == nil {
+			if o.onChunk != nil {
+				return 0, errors.New("invalid upstream stream event")
+			}
 			// 非 JSON 帧：原样降级写出，不计数（与修复前一致）。
 			if werr := writeSSE(payload); werr != nil {
 				return 0, werr
@@ -689,7 +731,8 @@ func StreamHint(w http.ResponseWriter, r io.Reader, hintFn func(string) string, 
 		// normalizeFrame 白名单——白名单会剥掉 error 字段，客户端就看不到上游
 		// code/msg/requestId。error.message 即上游原文（如 6004 限流、审核拦截），
 		// 计入有效帧（避免误判空流补写 "empty upstream stream"）。
-		if _, hasErr := obj["error"]; hasErr {
+		if obj["error"] != nil {
+			failed = true
 			// 旁路通知（账号处置用）：原始 payload 交给观察者，透传字节不变。
 			if o.onErrorFrame != nil {
 				o.onErrorFrame(payload)
@@ -698,6 +741,18 @@ func StreamHint(w http.ResponseWriter, r io.Reader, hintFn func(string) string, 
 				return 0, werr
 			}
 			return 1, nil
+		}
+		if o.onChunk != nil {
+			choices, _ := obj["choices"].([]any)
+			for _, v := range choices {
+				choice, _ := v.(map[string]any)
+				if fr, _ := choice["finish_reason"].(string); fr != "" {
+					ended = true
+				}
+				if choice["delta"] == nil && choice["message"] != nil {
+					choice["delta"] = choice["message"]
+				}
+			}
 		}
 		for _, ch := range repairFrame(obj) {
 			if werr := writeChunk(ch, payload); werr != nil {
@@ -714,17 +769,21 @@ readLoop:
 		line, err := br.ReadString('\n')
 		trimmed := strings.TrimRight(line, "\r\n")
 		switch {
-		case strings.HasPrefix(trimmed, "data: [DONE]"):
+		case strings.HasPrefix(trimmed, "data:") && strings.TrimSpace(trimmed[len("data:"):]) == "[DONE]":
 			// 上游显式结束：停止读取，DONE 之后的任何数据（含垃圾帧）一律不再透传。
 			// [DONE] 统一在循环结束后写出，保证恰好一个。
+			ended = true
 			break readLoop
-		case strings.HasPrefix(trimmed, "data: "):
-			n, werr := writeFrame(strings.TrimPrefix(trimmed, "data: "))
+		case strings.HasPrefix(trimmed, "data:"):
+			n, werr := writeFrame(strings.TrimSpace(trimmed[len("data:"):]))
 			validFrames += n
 			if werr != nil {
 				return werr
 			}
-		case trimmed != "":
+			if failed && o.onChunk != nil {
+				return nil
+			}
+		case trimmed != "" && o.onChunk == nil:
 			// 注释/其他行：原样透传
 			if _, werr := io.WriteString(w, line); werr != nil {
 				return werr
@@ -768,6 +827,15 @@ readLoop:
 	// 再补 [DONE] 保证客户端能正常收尾，并返回非 nil error 供调用方记录。
 	// 网关本地空流兜底帧走 hintFn=nil 的直写路径：该形态未覆盖（不编造 hint），
 	// 且 writeRaw 的 hintFn 闭包在空流路径下可能携带上一帧的上下文造成误配。
+	if o.onChunk != nil {
+		if validFrames == 0 {
+			return errEmptyStream
+		}
+		if !ended {
+			return io.ErrUnexpectedEOF
+		}
+		return nil
+	}
 	if validFrames == 0 {
 		_ = writeRaw(`{"error":{"message":"empty upstream stream","type":"upstream_error","code":"upstream_parse"}}`)
 	}

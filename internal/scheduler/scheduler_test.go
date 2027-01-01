@@ -16,6 +16,69 @@ import (
 	"github.com/linguo2625469/workbuddy2api-panel/internal/upstream"
 )
 
+func TestRevokedSessionStopsMaintenanceUntilNewLogin(t *testing.T) {
+	var hits atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		hits.Add(1)
+		w.Header().Set("WWW-Authenticate", `Bearer error="session_revoked"`)
+		http.Error(w, "unauthorized", 401)
+	}))
+	defer srv.Close()
+	p := pool.New("")
+	a := &auth.Auth{UID: "a", AccessToken: "old", RefreshToken: "r0"}
+	p.Add(a)
+	up := &upstream.Client{HTTP: srv.Client(), ChatBaseCN: srv.URL, BillingBaseCN: srv.URL, OnSessionRevoked: p.DisableRevoked}
+	s := New(Config{Pool: p, Upstream: up, IncludeDisabledInTasks: true})
+	s.RunKeepaliveNow()
+	s.RunCheckinNow()
+	s.RunActivityNow()
+	s.RunKeepaliveNow()
+	s.RunBalanceRefreshNow()
+	if _, err := up.ListTasks(a); !upstream.Revoked(err) {
+		t.Fatalf("expected local stop, got %v", err)
+	}
+	if st, _ := p.Status("a"); !st.Disabled || !st.NeedsLogin || p.Revive("a") || hits.Load() != 1 {
+		t.Fatalf("revoked credential reused: %+v, hits=%d", st, hits.Load())
+	}
+	p.Add(&auth.Auth{UID: "a", AccessToken: "fresh", RefreshToken: "r1"})
+	p.Revive("a")
+	p.DisableRevoked(a)
+	if st, _ := p.Status("a"); st.Disabled || st.NeedsLogin {
+		t.Fatal("late response disabled the new session")
+	}
+}
+
+func TestBalanceLimitsAndHotStart(t *testing.T) {
+	var concurrent, peak, hits atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		n := concurrent.Add(1)
+		defer concurrent.Add(-1)
+		for prev := peak.Load(); prev < n && !peak.CompareAndSwap(prev, n); prev = peak.Load() {
+		}
+		hits.Add(1)
+		w.Header().Set("Content-Type", "application/json")
+		w.Write([]byte(`{"code":0,"data":{"Response":{"Data":{"Accounts":[]}}}}`))
+	}))
+	defer srv.Close()
+	p := pool.New("")
+	for i := 0; i < 12; i++ {
+		p.Add(&auth.Auth{UID: jsonI64(int64(i)), AccessToken: "a"})
+	}
+	s := New(Config{Pool: p, Upstream: &upstream.Client{HTTP: srv.Client(), BillingBaseCN: srv.URL}})
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	s.StartBalanceRefresh(ctx, 0)
+	s.SetBalanceInterval(20 * time.Millisecond)
+	deadline := time.Now().Add(2 * time.Second)
+	for s.BalanceRefreshedAt().IsZero() && time.Now().Before(deadline) {
+		time.Sleep(time.Millisecond)
+	}
+	cancel()
+	if peak.Load() > 4 || hits.Load() < 12 {
+		t.Fatalf("expected hot-started limited refresh: hits=%v peak=%v", hits.Load(), peak.Load())
+	}
+}
+
 func TestNextFire(t *testing.T) {
 	loc := time.Local
 	now := time.Date(2026, 7, 27, 10, 0, 0, 0, loc)
@@ -673,7 +736,6 @@ func TestPausedVsDisabledTaskParticipation(t *testing.T) {
 		t.Errorf("checkin calls=%d want 2（正常 + 暂停参与；禁用跳过）", got)
 	}
 }
-
 
 // TestPausedStillTravels 暂停号照常跑旅行：旅行是纯 RPC（状态/派出/领奖 +
 // 领养前置上报），不发模型对话，与「让位防风控」不冲突——唯一被跳过的

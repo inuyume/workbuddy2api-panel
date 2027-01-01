@@ -1,10 +1,52 @@
 import { describe, it, expect } from 'vitest'
-import {deadline,pending,statusOf} from '@/features/accounts/state'
+import {deadline,pending,statusOf,tokenExpiry} from '@/features/accounts/state'
+import {changes,defaults,schema} from './settings/schema'
 import {requestMatches,signed,tokenCount} from '@/features/logs/data'
 import {taskStatus,autoTask,reward,queueGroups,type Queue} from '@/features/tasks/data'
+import {creditSummary} from './usage/balance'
+
+describe('首页账户积分',()=>{
+  const now=Date.parse('2027-01-01T00:00:00+08:00')
+  const a={uid:'a',credits:100,in_flight:0}
+  it('临期是余额的子集，不重复累计，排除企业无限额度哨兵',()=>{
+    const data=creditSummary([a,{...a,uid:'b',credits_expiring:120},{...a,uid:'c',credits_total:-1,credits:999999}])
+    expect([data.balance,data.soon,data.unlimited]).toEqual([200,100,1])
+    expect(data.rows[0].account.uid).toBe('b')
+  })
+  it('旧快照按窗口汇总未过期批次，空账号和零余额均可显示',()=>{
+    const batches=[-1,1,2,9].map(d=>({date:'',expires_at:new Date(now+d*86400000).toISOString(),remain:25}))
+    expect(creditSummary([{...a,credits_expiry_buckets:batches}],172800,now).soon).toBe(50)
+    expect(creditSummary([]).balance).toBe(0)
+    expect(creditSummary([{...a,credits:0,credits_expiring:7}]).soon).toBe(0)
+  })
+  it('过期和旧窗口的汇总不覆盖有效批次，边界日取服务端逐包金额',()=>{
+    const first={date:'2027-01-02',expires_at:'2027-01-02T00:00:00+08:00',remain:35}
+    const account={...a,credits_expiring:10,credits_expiry_buckets:[first]}
+    expect(creditSummary([account],86400,now).soon).toBe(10)
+    expect(creditSummary([account],7200,now).soon).toBe(0)
+    expect(creditSummary([account],86400,now+86400000).soon).toBe(0)
+    expect(creditSummary([account],0,now).soon).toBe(35)
+  })
+})
+
+describe('模型路由',()=>{
+  const initial=defaults({models:{aliases:{'claude-*':'cn:test'},hidden:['cn:hidden']}})
+  it('按完整映射替换，清空所有规则后仍提交空字典',()=>{
+    expect(changes({...initial,models__aliases:''},initial).body).toEqual({models:{aliases:{}}})
+    expect(changes({...initial,models__aliases:'one = alpha\ntwo* = global:beta'},initial).body).toEqual({models:{aliases:{one:'alpha','two*':'global:beta'}}})
+  })
+  it('拒绝重复和非末尾星号',()=>{
+    for(const rule of ['x = one\nx = two','a*b = x','cn:a = x','x = global:']) expect(schema.safeParse({...initial,models__aliases:rule}).success).toBe(false)
+  })
+})
 
 describe('账号状态',()=>{
   const base={uid:'u',credits:0,in_flight:0}
+  it('区别凭证即将过期和明确需要重新登录',()=>{
+    expect(tokenExpiry(100,0)?.near).toBe(true)
+    expect(tokenExpiry(0)).toBeNull()
+    expect(statusOf({...base,disabled:true,needs_login:true}).label).toBe('需重新登录')
+  })
   it('禁用与暂停分别标注，且暂停不视为冷却',()=>{
     expect(statusOf({...base,disabled:true}).kind).toBe('disabled')
     expect(statusOf({...base,paused:true}).kind).toBe('paused')

@@ -122,7 +122,7 @@ func (c *Client) ReportDesktopEvent(a *auth.Auth, events ...DesktopEvent) error 
 	if a.UID != "" {
 		req.Header.Set("X-User-Id", a.UID)
 	}
-	_, err = c.doJSON(req)
+	_, err = c.accountJSON(a, req)
 	return err
 }
 
@@ -221,7 +221,7 @@ func (c *Client) SetAppearanceTheme(a *auth.Auth, resourceKey string) error {
 	if a.UID != "" {
 		req.Header.Set("X-User-Id", a.UID)
 	}
-	_, err = c.doJSON(req)
+	_, err = c.accountJSON(a, req)
 	return err
 }
 
@@ -290,7 +290,7 @@ func (c *Client) ReportWebEvent(a *auth.Auth, eventCode, pageURL, elementID, ele
 	if a.UID != "" {
 		req.Header.Set("X-User-Id", a.UID)
 	}
-	_, err = c.doJSON(req)
+	_, err = c.accountJSON(a, req)
 	return err
 }
 
@@ -402,7 +402,7 @@ func (c *Client) MarketExpertList(a *auth.Auth, expertType string) ([]MarketExpe
 	var out struct {
 		Experts []MarketExpert `json:"experts"`
 	}
-	data, err := c.doJSON(req)
+	data, err := c.accountJSON(a, req)
 	if err != nil {
 		return nil, err
 	}
@@ -417,6 +417,9 @@ func (c *Client) MarketExpertList(a *auth.Auth, expertType string) ([]MarketExpe
 // expert_actual_use 等 JOIN 事件的 requestId 必须是该服务端 id——自造 UUID 不计数
 // （客户端 resolveRealRequestId 同款语义，Sunny row 2113 实证）。
 func (c *Client) DesktopChatWithExpert(a *auth.Auth, expertID string) (conversationID, requestID string, err error) {
+	if a.Retired() {
+		return "", "", retiredError()
+	}
 	conversationID = fmt.Sprintf("wb2api-conv-%d", time.Now().UnixNano())
 	body := map[string]any{
 		"model": "fast-model",
@@ -457,10 +460,7 @@ func (c *Client) DesktopChatWithExpert(a *auth.Auth, expertID string) (conversat
 		h.Set("X-Expert-Id", expertID)
 	}
 	if os.Getenv("WB2A_DEBUG_CHAT") != "" {
-		fmt.Printf("[dbg] URL=%s\n", req.URL)
-		for k := range req.Header {
-			fmt.Printf("[dbg] %s: %s\n", k, req.Header.Get(k))
-		}
+		fmt.Printf("[dbg] path=%s headers=%d\n", req.URL.Path, len(req.Header))
 	}
 	resp, err := c.HTTP.Do(req)
 	if err != nil {
@@ -471,7 +471,10 @@ func (c *Client) DesktopChatWithExpert(a *auth.Auth, expertID string) (conversat
 		fmt.Printf("[dbg] status=%d enc=%q\n", resp.StatusCode, resp.Header.Get("Content-Encoding"))
 	}
 	if resp.StatusCode != 200 {
-		b, _ := io.ReadAll(io.LimitReader(resp.Body, 200))
+		b, e := io.ReadAll(io.LimitReader(resp.Body, 200))
+		if e == nil && c.sessionRejected(a, resp, b) {
+			return "", "", retiredError()
+		}
 		return "", "", fmt.Errorf("chat http %d: %s", resp.StatusCode, b)
 	}
 	// 从 SSE 流抓第一个 data.id 作为服务端 requestId（读干流避免残留连接）。
@@ -483,11 +486,7 @@ func (c *Client) DesktopChatWithExpert(a *auth.Auth, expertID string) (conversat
 		if n > 0 {
 			buf = append(buf, tmp[:n]...)
 			if os.Getenv("WB2A_DEBUG_CHAT") != "" {
-				dbg := string(tmp[:n])
-				if len(dbg) > 120 {
-					dbg = dbg[:120]
-				}
-				fmt.Printf("[dbg-rd %d] %q\n", n, dbg)
+				fmt.Printf("[dbg-rd] bytes=%d\n", n)
 			}
 			// 从上次搜索位置继续：SSE 里 `"id":"` 可能先出现在消息 id 等字段，
 			// 若不推进偏移，首个不匹配的 id 会让循环永远重复命中同一位置，

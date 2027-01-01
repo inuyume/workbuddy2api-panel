@@ -27,7 +27,7 @@ import (
 )
 
 // SchemaVersion 当前数据库结构版本（写入 PRAGMA user_version）。
-const SchemaVersion = 1
+const SchemaVersion = 2
 
 // DB 包装 *sql.DB，附加底层文件路径信息供统计与备份展示。
 type DB struct {
@@ -216,6 +216,16 @@ func (d *DB) migrate(ctx context.Context) error {
 		)`,
 		`CREATE INDEX IF NOT EXISTS idx_task_runs_started ON task_runs(started_at_ms DESC, id DESC)`,
 		`CREATE INDEX IF NOT EXISTS idx_task_runs_type_uid ON task_runs(task_type, uid, started_at_ms DESC)`,
+		// 原始提示词、输入图片和凭证不入库。只保存查询归属及规范化回执。
+		`CREATE TABLE IF NOT EXISTS media_tasks (
+			task_id TEXT PRIMARY KEY,
+			uid TEXT NOT NULL,
+			model TEXT NOT NULL,
+			status TEXT NOT NULL,
+			result BLOB NOT NULL,
+			updated_at INTEGER NOT NULL
+		)`,
+		`CREATE INDEX IF NOT EXISTS idx_media_updated ON media_tasks(updated_at)`,
 	}
 	for _, stmt := range stmts {
 		if _, err := tx.ExecContext(ctx, stmt); err != nil {

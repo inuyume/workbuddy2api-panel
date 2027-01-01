@@ -1,7 +1,5 @@
-# syntax=m.daocloud.io/docker.io/docker/dockerfile:1
-
 # ===== 前端构建阶段 =====
-FROM m.daocloud.io/docker.io/library/node:22-alpine AS web-build
+FROM node:22-alpine AS web-build
 WORKDIR /web
 COPY internal/panel/web/package.json internal/panel/web/package-lock.json ./
 RUN npm ci --no-audit --no-fund
@@ -9,16 +7,11 @@ COPY internal/panel/web/ ./
 RUN npm run build
 
 # ===== Go 构建阶段 =====
-FROM m.daocloud.io/docker.io/library/golang:1.23-alpine AS build
+FROM golang:1.23-alpine AS build
 WORKDIR /src
 COPY go.mod go.sum ./
 
-ENV GOPROXY=https://goproxy.cn,direct \
-    GOSUMDB=sum.golang.google.cn
-
-RUN go env -w GOPROXY="$GOPROXY" GOSUMDB="$GOSUMDB" \
- && go env GOPROXY GOSUMDB \
- && go mod download
+RUN go mod download
 
 COPY . .
 COPY --from=web-build /web/dist/ internal/panel/web/dist/
@@ -28,17 +21,12 @@ RUN CGO_ENABLED=0 go build -trimpath -ldflags="-s -w" -o /out/wb2api ./cmd/serve
  && CGO_ENABLED=0 go build -trimpath -ldflags="-s -w" -o /out/credit ./cmd/credit
 
 # ===== 运行阶段 =====
-FROM m.daocloud.io/docker.io/library/alpine:3.20
+FROM alpine:3.20
 
-# 国内 apk 源 + 强制升级 openssh 到 3.20 分支修复版（>=9.7_p1-r6），规避 CVE-2026-123158
-RUN sed -i \
-      -e 's#http://dl-cdn.alpinelinux.org/alpine#https://mirrors.tuna.tsinghua.edu.cn/alpine#g' \
-      -e 's#https://dl-cdn.alpinelinux.org/alpine#https://mirrors.tuna.tsinghua.edu.cn/alpine#g' \
-      /etc/apk/repositories \
- && apk add --no-cache --upgrade \
+RUN apk add --no-cache --upgrade \
       wget ca-certificates tzdata python3 bash \
  && apk upgrade --no-cache \
- && apk add --no-cache --upgrade openssh>=9.7_p1-r6 \
+ && apk add --no-cache --upgrade 'openssh>=9.7_p1-r6' \
  && apk del openssh \
  && adduser -D -u 10001 app \
  && mkdir -p /app/auths /app/data \

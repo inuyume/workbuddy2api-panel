@@ -36,6 +36,15 @@ func VerifyBearer(r *http.Request, key string) bool {
 	return subtle.ConstantTimeCompare(digest(tok), digest(key)) == 1
 }
 
+// VerifyAPIKey supports SDKs that send x-api-key. An explicit Authorization
+// header is authoritative, even when malformed. Admin routes stay Bearer-only.
+func VerifyAPIKey(r *http.Request, key string) bool {
+	if key == "" || len(r.Header.Values("Authorization")) != 0 {
+		return VerifyBearer(r, key)
+	}
+	return subtle.ConstantTimeCompare(digest(r.Header.Get("X-Api-Key")), digest(key)) == 1
+}
+
 // digest 返回 s 的 SHA-256（定长 32 字节，供常量时间比较）。
 func digest(s string) []byte {
 	sum := sha256.Sum256([]byte(s))

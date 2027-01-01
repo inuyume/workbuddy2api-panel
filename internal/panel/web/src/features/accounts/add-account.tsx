@@ -34,8 +34,8 @@ function Authorization({login,reset}:{login:Login;reset:()=>void}) {
   </div>
 }
 
-function LoginForm(){
-  const [realm,setRealm]=useState('cn')
+function LoginForm({initialRealm='cn'}:{initialRealm?:string}){
+  const [realm,setRealm]=useState(initialRealm)
   const start=useMutation({mutationFn:async()=>{
     const login=await post<Login>('login/start',{realm})
     if(!login.state || new URL(login.url).protocol!=='https:') throw new Error('授权链接无效，请重新获取。')
@@ -58,11 +58,12 @@ function ImportForm(){
   </FieldGroup></form>
 }
 
-export function AddAccount(){
-  return <Dialog><DialogTrigger render={<Button/>}><UserPlus data-icon="inline-start" aria-hidden/>添加账号</DialogTrigger>
-    <DialogContent><DialogHeader><DialogTitle>添加账号</DialogTitle><DialogDescription>添加完成后，账号池会自动更新。</DialogDescription></DialogHeader>
+export function AddAccount({relogin}:{relogin?:Identity}){
+  const label=relogin?'重新登录':'添加账号'
+  return <Dialog><DialogTrigger render={<Button size={relogin?'sm':'default'}/>}><UserPlus data-icon="inline-start" aria-hidden/>{label}</DialogTrigger>
+    <DialogContent><DialogHeader><DialogTitle>{label}</DialogTitle><DialogDescription>{relogin?`请使用 ${relogin.nickname||relogin.uid.slice(0,8)} 对应的账号授权，完成后自动恢复选号。`:'添加完成后，账号池会自动更新。'}</DialogDescription></DialogHeader>
       <Tabs defaultValue="login" className="gap-5"><TabsList><TabsTrigger value="login">浏览器登录</TabsTrigger><TabsTrigger value="import">导入 JSON</TabsTrigger></TabsList>
-        <TabsContent value="login"><LoginForm/></TabsContent><TabsContent value="import"><ImportForm/></TabsContent>
+        <TabsContent value="login"><LoginForm initialRealm={relogin?.realm}/></TabsContent><TabsContent value="import"><ImportForm/></TabsContent>
       </Tabs>
     </DialogContent>
   </Dialog>

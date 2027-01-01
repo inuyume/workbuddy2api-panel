@@ -15,9 +15,25 @@ import (
 func (p *Pool) Disable(uid, reason string) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
-	if e, ok := p.byUID[uid]; ok {
+	if e, ok := p.byUID[uid]; ok && !e.a.Retired() {
 		p.disableLocked(e, reason)
 	}
+}
+
+const revokedReason = "授权已撤销，请重新登录"
+
+// Ignore stale responses from a credential replaced by a new login.
+func (p *Pool) DisableRevoked(a *auth.Auth) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if e := p.byUID[a.UID]; e != nil && e.a == a {
+		a.Retire()
+		p.disableLocked(e, revokedReason)
+	}
+}
+
+func (s Status) SkipMaintenance(includeDisabled bool) bool {
+	return s.Disabled && (!includeDisabled || s.DisabledReason == revokedReason)
 }
 
 // NoteSessionDead 记录一次 ErrSessionDead（12153）——**不立即禁用**。
@@ -33,10 +49,11 @@ func (p *Pool) NoteSessionDead(uid string) bool {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	e, ok := p.byUID[uid]
-	if !ok {
+	if !ok || e.a.Retired() {
 		return false
 	}
 	e.sessionDeadFails++
+	p.dirty.Store(true)
 	if e.sessionDeadFails < sessionDeadThreshold {
 		return false
 	}
@@ -50,8 +67,9 @@ func (p *Pool) NoteSessionDead(uid string) bool {
 func (p *Pool) ClearSessionDead(uid string) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
-	if e, ok := p.byUID[uid]; ok {
+	if e, ok := p.byUID[uid]; ok && e.sessionDeadFails > 0 {
 		e.sessionDeadFails = 0
+		p.dirty.Store(true)
 	}
 }
 
@@ -62,7 +80,7 @@ func (p *Pool) ClearSessionDead(uid string) {
 func (p *Pool) ReviveDisabled(uid string) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
-	if e, ok := p.byUID[uid]; ok && e.disabled {
+	if e, ok := p.byUID[uid]; ok && e.disabled && !e.a.Retired() {
 		e.disabled = false
 		e.reason = ""
 		e.sessionDeadFails = 0
@@ -78,7 +96,7 @@ func (p *Pool) Revive(uid string) bool {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	e, ok := p.byUID[uid]
-	if !ok {
+	if !ok || e.a.Retired() {
 		return false
 	}
 	e.disabled = false
@@ -221,21 +239,7 @@ func (p *Pool) NoteModelCost(uid, model string, credit float64, tokens int) {
 	if !ok {
 		return
 	}
-	if credit > 0 {
-		d := int64(credit + 0.5) // 四舍五入
-		if d > e.credits {
-			d = e.credits // 钳 0：扣穿（对账延迟/消费早于记账）不产生负余额
-		}
-		e.credits -= d
-		if e.creditsExpiring > 0 {
-			if d > e.creditsExpiring {
-				e.creditsExpiring = 0
-			} else {
-				e.creditsExpiring -= d
-			}
-		}
-		p.deductExpiryLocked(e, d)
-	}
+	p.chargeLocked(e, credit)
 	if e.modelCost == nil {
 		e.modelCost = make(map[string]modelCostEntry)
 	}
@@ -256,6 +260,29 @@ func (p *Pool) NoteModelCost(uid, model string, credit float64, tokens int) {
 		}
 	}
 	p.dirty.Store(true) // 账本已持久化：写入口统一置脏
+}
+
+// NoteCharge 只扣减余额。按张或秒计费、缺少 token 数的请求不纳入对话单价估算。
+func (p *Pool) NoteCharge(uid string, credit float64) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if e := p.byUID[uid]; e != nil {
+		p.chargeLocked(e, credit)
+	}
+}
+
+func (p *Pool) chargeLocked(e *entry, credit float64) {
+	if credit <= 0 || e.creditsTotal == -1 {
+		return
+	}
+	d := min(e.credits, int64(credit+0.5))
+	if d <= 0 {
+		return
+	}
+	e.credits -= d
+	e.creditsExpiring = max(0, e.creditsExpiring-d)
+	p.deductExpiryLocked(e, d)
+	p.dirty.Store(true)
 }
 
 // deductExpiryLocked 按 FEFO 近似扣减到期快照：先从最早的自然日桶扣，扣穿再顺延。
@@ -594,7 +621,9 @@ func (p *Pool) statusOf(uid string, e *entry) Status {
 		RateLimitedModels:        p.rateLimitedModelsLocked(e, now),
 		Realm:                    e.a.Realm(),
 		Enterprise:               e.a.IsEnterprise(),
-		Nickname:                 e.a.Nickname,
+		Nickname:                 e.a.NicknameValue(),
+		TokenExpiresAt:           e.a.ExpiryUnix(),
+		NeedsLogin:               e.disabled && e.reason == revokedReason,
 		Credits:                  e.credits,
 		CreditsTotal:             e.creditsTotal,
 		CreditsExpiring:          e.creditsExpiring,
@@ -603,23 +632,23 @@ func (p *Pool) statusOf(uid string, e *entry) Status {
 		// 拷贝一份：List 返回后 JSON 序列化在锁外进行，不能与 NoteModelCost 的
 		// 原地扣减共享底层数组（数据竞争）。
 		CreditsExpiryBuckets: append([]ExpiryBucket(nil), e.expiryBuckets...),
-		Cooling:                  now.Before(e.until) || now.Before(e.breakerUntil),
-		Disabled:                 e.disabled,
-		Paused:                   e.paused,
-		SuccessCount:             e.successCount,
-		ErrTotal:                 e.errTotal,
-		CheckinDone:              e.lastCheckinDay == now.Format("2006-01-02"),
-		TokenUsage:               e.tokenUsage,
-		LastSuccessTime:          e.lastSuccess,
-		LastErrTime:              e.lastErr,
-		Until:                    e.until,
-		SoftStreak:               e.softStreak,
-		ModelCosts:               p.modelCostsStatusLocked(e, now),
-		ConsecutiveFails:         e.consecutiveFails,
-		DegradeUntil:             e.degradeUntil,
-		InFlight:                 int(e.inFlight.Load()),
-		BreakerFails:             e.fails,
-		BreakerUntil:             e.breakerUntil,
+		Cooling:              now.Before(e.until) || now.Before(e.breakerUntil),
+		Disabled:             e.disabled,
+		Paused:               e.paused,
+		SuccessCount:         e.successCount,
+		ErrTotal:             e.errTotal,
+		CheckinDone:          e.lastCheckinDay == now.Format("2006-01-02"),
+		TokenUsage:           e.tokenUsage,
+		LastSuccessTime:      e.lastSuccess,
+		LastErrTime:          e.lastErr,
+		Until:                e.until,
+		SoftStreak:           e.softStreak,
+		ModelCosts:           p.modelCostsStatusLocked(e, now),
+		ConsecutiveFails:     e.consecutiveFails,
+		DegradeUntil:         e.degradeUntil,
+		InFlight:             int(e.inFlight.Load()),
+		BreakerFails:         e.fails,
+		BreakerUntil:         e.breakerUntil,
 	}
 	// reason 仅在冷却/禁用中透出（issue #171）：软冷却按 until 到期恢复，
 	// 但 until/coolKind/reason 字段按设计不主动清理（NoteSuccess 注释：

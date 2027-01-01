@@ -335,6 +335,10 @@ func (p *Panel) runQueueItems(accts []queueAccount, items []queueItem, concurren
 				return
 			}
 			defer p.unlockAccount(one.a.UID)
+			if one.a.Retired() {
+				p.queueSet(q, one.a.UID, func(it *queueItem) { it.Status, it.Message = "skipped", "账号凭证已失效或已更换" })
+				return
+			}
 			// 前置：批量接受尚未接受的任务。上游对 not_accepted 的任务不计数——
 			// 面板「一键完成」一直有这步，队列路径此前漏了（表现为上报 200 但进度
 			// 一直 not_accepted、无法领奖）。失败不阻塞（行为事件才是进度判据）。
@@ -344,6 +348,10 @@ func (p *Panel) runQueueItems(accts []queueAccount, items []queueItem, concurren
 			for i := range q.items {
 				uid, kind, code := q.snapshotAt(i)
 				if uid != one.a.UID {
+					continue
+				}
+				if one.a.Retired() {
+					p.queueMarkAt(i, "skipped", "账号凭证已失效或已更换")
 					continue
 				}
 				p.queueMarkAt(i, "running", "")

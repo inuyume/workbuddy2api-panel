@@ -63,7 +63,7 @@ func TestLiveConfigPromptAndGlobalHotApply(t *testing.T) {
 
 	// 热切换为 custom + 新正文：下一次请求出站 system 立即替换。
 	g2 := false
-	live.Store(livecfg.Snapshot{PromptMode: "custom", PromptText: "HOT_SYS_PROMPT", GlobalEnabled: &g2})
+	live.Store(livecfg.Snapshot{PromptMode: "custom", PromptText: "HOT_SYS_PROMPT", GlobalEnabled: &g2, ModelAliases: map[string]string{"external": "global:glm-5.2", "local": "cn:glm-5.2", "wild-*": "cn:glm-5.2"}})
 	rec = httptest.NewRecorder()
 	h.ServeHTTP(rec, httptest.NewRequest("POST", "/v1/chat/completions",
 		strings.NewReader(`{"model":"glm-5.2","stream":true,"messages":[{"role":"system","content":"ORIG_SYS"},{"role":"user","content":"hi"}]}`)))
@@ -95,6 +95,10 @@ func TestLiveConfigPromptAndGlobalHotApply(t *testing.T) {
 	if strings.Contains(rec.Body.String(), "global:") {
 		t.Fatalf("global.enabled=false should hide global: models, got %s", rec.Body.String())
 	}
+	if !strings.Contains(rec.Body.String(), `"id":"local"`) || strings.Contains(rec.Body.String(), `"id":"external"`) || strings.Contains(rec.Body.String(), "wild-*") {
+		t.Fatal(rec.Body)
+	}
+	gatewayJSON(t, gatewayRequest(h, "POST", "/v1/responses", `{"model":"external","input":"hi"}`), 400)
 }
 
 // TestDegradeIsolatedBySystemFingerprint 端到端回归：客户端 A 的 system 触发内容误报后，

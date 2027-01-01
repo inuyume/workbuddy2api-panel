@@ -27,6 +27,8 @@
   --chart-3: #8456cf;
   --chart-4: #c47812;
   --chart-5: #c44074;
+  --credit-regular: #2465ce;
+  --credit-expiring: #cb7109;
   --radius: .55rem;
 }
 .dark {
@@ -51,6 +53,8 @@
   --chart-3: #bd9aff;
   --chart-4: #f5b24d;
   --chart-5: #fb84ab;
+  --credit-regular: #80aeff;
+  --credit-expiring: #ffc273;
 }
 @theme inline {
   --font-sans: 'Geist Variable', 'PingFang SC', 'Microsoft YaHei UI', 'Noto Sans CJK SC', sans-serif;
@@ -131,7 +135,8 @@
   .data-grid th button { @apply inline-flex items-center gap-1 rounded-sm py-1.5 hover:text-foreground; }
   .data-grid th button svg { @apply size-3 opacity-55; }
   .data-grid th[aria-sort] button { color: var(--primary) }
-  .data-grid :is(td,th)[data-align=right] { text-align:right }
+  .data-grid :is(td,th)[data-align=right] { text-align:right; font-variant-numeric:tabular-nums }
+  .data-grid th[data-align=right] button { justify-content:flex-end; width:100% }
   .data-grid td { padding-block:.825rem; font-size:13px; }
   .data-grid td:first-child { font-weight:520 }
   .data-grid td:not([data-align]) { max-width:22rem; white-space:normal; overflow-wrap:anywhere; }
@@ -151,6 +156,19 @@
   .rank-track { @apply mt-1.5 h-1 rounded-full bg-muted; }
   .rank-track > div { @apply h-full rounded-full; background:var(--chart-1) }
   .ranking[data-kind=account] .rank-track > div { background:var(--chart-2) }
+  .credit-total { @apply flex flex-wrap items-baseline gap-x-2 gap-y-1; }
+  .credit-total strong { font-size:clamp(1.875rem,3.5vw,2.625rem); line-height:1.15; letter-spacing:-.035em; overflow-wrap:anywhere }
+  .credit-track { @apply flex h-3 min-w-0 overflow-hidden rounded-full bg-muted; }
+  .credit-track[data-small] { background:color-mix(in srgb,var(--muted-foreground) 22%,var(--background)) }
+  .credit-track > span { min-width:2px; background:var(--credit-regular); }
+  .credit-track > span[data-soon] { background:var(--credit-expiring); }
+  .credit-track > span + span { border-left:2px solid var(--background); min-width:4px }
+  .credit-track[data-small] { height:6px; }
+  .credit-label { @apply flex flex-wrap items-center gap-x-2 gap-y-0.5; }
+  .credit-label::before { content:''; width:.625rem; height:.625rem; border-radius:2px; background:var(--credit-regular) }
+  .credit-label[data-soon]::before { background:var(--credit-expiring); border-radius:50% }
+  .credit-row { @apply grid items-center gap-x-5 gap-y-2 py-3 sm:grid-cols-[minmax(7rem,1fr)_minmax(7rem,2fr)_minmax(8rem,1fr)]; }
+  .credit-row > :last-child { @apply sm:text-right; }
   .log-box { @apply max-h-96 overflow-auto overscroll-contain rounded-lg bg-muted p-3 font-mono text-xs leading-6; }
   .log-box > div { @apply grid grid-cols-[auto_auto_1fr] gap-3 whitespace-pre-wrap wrap-anywhere; content-visibility:auto; contain-intrinsic-size:auto 24px; }
   .log-box > div > span:first-child { @apply text-muted-foreground; }
@@ -165,6 +183,15 @@
 [data-slot=chart] .recharts-surface:focus-visible { outline:2px solid var(--ring); outline-offset:2px; }
 [data-slot].transition-all { transition-property:color, background-color, border-color, opacity, transform, box-shadow; }
 @media (max-width: 639px) {
+  .credit-overview [data-slot=card-header] .toolbar { gap:.125rem }
+  .credit-overview [data-slot=card-header] :is(button,a) { padding-inline:.5rem; font-size:13px }
+  .credit-overview [data-slot=card-content] { gap:.875rem }
+  .credit-row { grid-template-columns:minmax(0,1fr) auto; align-items:baseline; column-gap:.5rem }
+  .credit-row .credit-track { grid-row:2; grid-column:1/-1 }
+  .credit-label { font-size:.8125rem; gap:.375rem }
+  .topbar { min-height:3.75rem; padding-inline:.75rem }
+  #content { padding-inline:.875rem }
+  .page { gap:1rem }
   .data-grid :is(table,thead,tbody,tr) { display:block }
   .data-grid thead tr { display:flex; flex-wrap:wrap; padding:.25rem; background:var(--canvas); border-radius:.5rem }
   .data-grid thead th { display:block; height:auto; padding:0 .5rem; }
@@ -174,13 +201,31 @@
   .data-grid td::before { content:attr(data-label); flex:none; color:var(--muted-foreground); font-weight:400 }
   .data-grid td > * { min-width:0 }
   .data-grid td > .toolbar { justify-content:flex-end }
+  .data-grid[data-compact] thead { display:none }
+  .data-grid[data-compact] tbody tr { display:grid; grid-template-columns:repeat(2,minmax(0,1fr)); gap:.5rem 1rem; padding-block:1rem }
+  .data-grid[data-compact] tbody td { display:block; min-width:0; padding:0; text-align:left; white-space:normal; overflow-wrap:anywhere; font-size:14px }
+  .data-grid[data-compact] tbody td::before { display:block; font-size:12px }
+  .data-grid[data-compact] tbody td:first-child { grid-column:1/-1; font-weight:600; font-size:15px }
+  .data-grid[data-compact] tbody td:first-child::before { display:none }
   .stats > div:last-child:nth-child(odd) { grid-column:1/-1 }
   .brand { font-size:1rem }
   .nav-inner { padding-inline:.8rem }
   [data-slot=sheet-content][data-side=right] { width:95vw }
 }
+@media (max-width: 359px) {
+  .credit-overview [data-slot=card-header] [data-icon=inline-end] { display:none }
+  .credit-legend { flex-direction:column; gap:.375rem }
+  .credit-label > :last-child { margin-left:auto }
+  .topbar { gap:.25rem; padding-inline:.5rem }
+  .topbar h1 { font-size:1.125rem }
+  .topbar > :last-child { gap:.125rem }
+  .stats > div { padding:.875rem .75rem }
+}
 @media (pointer:coarse) {
-  :is(button:not([role=switch]),[data-slot=input],[data-slot=input-group],[role=option],[role=menuitem],.health) { min-height:44px }
+  :is(button:not([role=switch]),[data-slot=input],[data-slot=input-group],[role=option],[role=menuitem],.health,.credit-overview a) { min-height:44px }
+  [data-slot=field]:has([role=switch]) { min-height:44px }
+  [data-slot=switch]::after { inset-block:-14px }
+  .data-grid [data-slot=button] { min-width:44px }
   [data-slot=tabs-list] { min-height:50px }
   button:has(svg:only-child) { min-width:44px }
 }

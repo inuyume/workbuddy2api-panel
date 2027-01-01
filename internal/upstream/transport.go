@@ -7,10 +7,23 @@ package upstream
 
 import (
 	"crypto/tls"
+	"errors"
 	"net"
 	"net/http"
+	"strings"
 	"time"
 )
+
+// net/http does not treat custom refresh and device-token headers as sensitive.
+// Keep credential-bearing redirects on the original host and scheme, and never
+// replay a POST (a token rotation or a paid job) after a redirect.
+func sameOriginRedirect(req *http.Request, via []*http.Request) error {
+	first := via[0]
+	if len(via) >= 10 || first.Method != http.MethodGet && first.Method != http.MethodHead || req.URL.Scheme != first.URL.Scheme || !strings.EqualFold(req.URL.Host, first.URL.Host) {
+		return errors.New("upstream redirect rejected")
+	}
+	return nil
+}
 
 // 连接层参数集中定义（与 server/backoff.go 同风格：一处定义，测试可回读断言）。
 const (

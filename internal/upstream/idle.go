@@ -8,6 +8,16 @@ import (
 	"time"
 )
 
+type cancelBody struct {
+	io.ReadCloser
+	cancel context.CancelFunc
+}
+
+func (b *cancelBody) Close() error {
+	b.cancel()
+	return b.ReadCloser.Close()
+}
+
 // idleMonitoringBody 包在聊天 SSE body 外层：
 // 每次读到底层数据（n>0）就刷新 lastRead；后台 goroutine 周期检查，
 // 静默超过 idle 就 cancel 请求 context，中断阻塞中的 Read。

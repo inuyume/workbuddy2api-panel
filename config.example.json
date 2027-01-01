@@ -75,8 +75,9 @@
     "sanitize_blacklist_fingerprints": true
   },
   "models": {
-    "_comment": "hidden: 不对外暴露的模型黑名单。裸名=两域都藏；\"cn:xxx\"/\"global:xxx\"=只藏该域。/v1/models 列表过滤 + chat 点名拒绝，面板保存后热生效。",
-    "hidden": []
+    "_comment": "hidden: 裸名隐藏两域，cn:xxx/global:xxx 只隐藏该域。aliases: 对话模型别名，如 {\"my-model\":\"cn:glm-5.2\",\"my-*\":\"cn:deepseek-v4.1-flash\"}；精确优先，再匹配最长前缀。",
+    "hidden": [],
+    "aliases": {}
   },
   "prompt": {
     "mode": "passthrough",

@@ -97,8 +97,10 @@ type Panel struct {
 
 	// logins 进行中的 OAuth 设备授权会话（state → 会话信息）。
 	// poll 成功或超时（loginTTL）后剔除；面板常驻进程，容量天然有界。
-	loginMu sync.Mutex
-	logins  map[string]loginSession
+	loginMu       sync.Mutex
+	logins        map[string]loginSession
+	credentialsMu sync.Mutex // serialize panel file + pool changes; never held during HTTP
+	profilesMu    sync.Mutex
 
 	// taskMu/taskLocks 一键完成任务的 per-account 互斥：同一账号的任务动作
 	// （单任务 / 全量）同时只允许一条在跑。重复点击直接返回 409"仍在执行"，
@@ -185,6 +187,7 @@ func (p *Panel) routes() {
 	p.mux.HandleFunc("POST /panel/api/accounts/{uid}/resume", p.withAuth(p.accountResume))
 	p.mux.HandleFunc("POST /panel/api/accounts/{uid}/checkin", p.withAuth(p.accountCheckin))
 	p.mux.HandleFunc("POST /panel/api/accounts/{uid}/balance", p.withAuth(p.accountBalance))
+	p.mux.HandleFunc("POST /panel/api/accounts/{uid}/keepalive", p.withAuth(p.accountKeepalive))
 	p.mux.HandleFunc("POST /panel/api/accounts/{uid}/remove", p.withAuth(p.accountRemove))
 	p.mux.HandleFunc("GET /panel/api/accounts/{uid}/tasks", p.withAuth(p.accountTasks))
 	p.mux.HandleFunc("POST /panel/api/accounts/{uid}/tasks/accept", p.withAuth(p.accountTaskAccept))
@@ -296,6 +299,7 @@ func (p *Panel) overview(w http.ResponseWriter, r *http.Request) {
 		// 更新（默认每 5 分钟）——把这两个数透出，前端才能如实标注「x 分钟前更新」。
 		"balance_refresh_sec":  p.balanceRefreshSec(),
 		"balance_refreshed_at": p.balanceRefreshedAt(),
+		"expiring_soon_sec":    int64(p.expiringSoonWindow() / time.Second),
 	})
 }
 
@@ -585,7 +589,10 @@ func (p *Panel) accountRevive(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusNotFound, "account not found")
 		return
 	}
-	p.cfg.Pool.Revive(uid)
+	if !p.cfg.Pool.Revive(uid) {
+		writeErr(w, 409, "授权已撤销，请重新登录")
+		return
+	}
 	log.Printf("panel: revive uid=%s（人工清除禁用/冷却/熔断）", uid)
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
 }
@@ -643,6 +650,11 @@ func (p *Panel) accountCheckin(w http.ResponseWriter, r *http.Request) {
 	if a.IsEnterprise() {
 		checkinMsg = "企业账号无签到体系（已跳过签到，仅刷新额度）"
 	} else if err := p.cfg.Upstream.DailyCheckin(a); err != nil {
+		if upstream.Revoked(err) {
+			p.cfg.Pool.DisableRevoked(a)
+			writeErr(w, 409, "授权已撤销，请重新登录")
+			return
+		}
 		checkinMsg = err.Error() // "今天已签到"等业务错误照常查余额
 		// 幂等拒绝同样是「今日已签」，标记后按钮显示「已签」。
 		if upstream.IsAlreadyCheckin(err) {
@@ -662,6 +674,9 @@ func (p *Panel) accountCheckin(w http.ResponseWriter, r *http.Request) {
 	}
 	remain, total, expiring, earliestAt, earliestRemaining, buckets, err := p.cfg.Upstream.UserResourceSnapshot(a, p.expiringSoonWindow())
 	if err != nil {
+		if upstream.Revoked(err) {
+			p.cfg.Pool.DisableRevoked(a)
+		}
 		resp["balance_error"] = err.Error()
 		writeJSON(w, http.StatusOK, resp)
 		return
@@ -691,6 +706,9 @@ func (p *Panel) accountBalance(w http.ResponseWriter, r *http.Request) {
 	}
 	remain, total, expiring, earliestAt, earliestRemaining, buckets, err := p.cfg.Upstream.UserResourceSnapshot(a, p.expiringSoonWindow())
 	if err != nil {
+		if upstream.Revoked(err) {
+			p.cfg.Pool.DisableRevoked(a)
+		}
 		writeErr(w, http.StatusBadGateway, "user resource: "+err.Error())
 		return
 	}
@@ -705,8 +723,38 @@ func (p *Panel) accountBalance(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "credits": remain, "credits_total": total})
 }
 
+func (p *Panel) accountKeepalive(w http.ResponseWriter, r *http.Request) {
+	if p.cfg.Scheduler == nil {
+		writeErr(w, 501, "scheduler not available")
+		return
+	}
+	uid := r.PathValue("uid")
+	if _, ok := p.cfg.Pool.Status(uid); !ok {
+		writeErr(w, 404, "account not found")
+		return
+	}
+	if err := p.cfg.Scheduler.RefreshAccount(uid); err != nil {
+		writeErr(w, 502, err.Error())
+		return
+	}
+	writeJSON(w, 200, map[string]any{"ok": true, "message": "账号凭证已刷新"})
+}
+
+func (p *Panel) installCredential(a *auth.Auth) error {
+	p.credentialsMu.Lock()
+	defer p.credentialsMu.Unlock()
+	if err := a.SaveAtomic(); err != nil {
+		return err
+	}
+	p.cfg.Pool.Add(a)
+	p.cfg.Pool.Revive(a.UID)
+	return nil
+}
+
 // accountRemove 移除账号：先出池（立即落盘 state），再删 auth 文件。
 func (p *Panel) accountRemove(w http.ResponseWriter, r *http.Request) {
+	p.credentialsMu.Lock()
+	defer p.credentialsMu.Unlock()
 	uid := r.PathValue("uid")
 	a := p.cfg.Pool.Remove(uid)
 	if a == nil {
@@ -715,7 +763,7 @@ func (p *Panel) accountRemove(w http.ResponseWriter, r *http.Request) {
 	}
 	fileMsg := ""
 	if a.FilePath != "" {
-		if err := os.Remove(a.FilePath); err != nil && !os.IsNotExist(err) {
+		if err := a.RemoveFile(); err != nil && !os.IsNotExist(err) {
 			fileMsg = err.Error()
 		}
 	}
@@ -784,10 +832,13 @@ func (p *Panel) balanceAll(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusNotImplemented, "scheduler not available")
 		return
 	}
-	p.cfg.Scheduler.RunBalanceRefreshNow()
-	p.syncNicknames()
+	failed := p.cfg.Scheduler.RunBalanceRefreshNow()
+	if p.profilesMu.TryLock() {
+		p.syncNicknames()
+		p.profilesMu.Unlock()
+	}
 	log.Printf("panel: 手动全量余额刷新完成")
-	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "accounts": p.cfg.Pool.List()})
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "accounts": p.cfg.Pool.List(), "failed": failed})
 }
 
 // compensation 查询全部账号的补偿活动状态（**只读**，不发起任何领取）。
@@ -918,7 +969,7 @@ func (p *Panel) syncNicknames() {
 				mu.Unlock()
 				return
 			}
-			if p.cfg.Pool.SetNickname(j.uid, nick) {
+			if !j.a.Retired() && p.cfg.Pool.SetNickname(j.uid, nick) {
 				mu.Lock()
 				updated++
 				mu.Unlock()
@@ -1034,6 +1085,11 @@ func (p *Panel) packages(w http.ResponseWriter, r *http.Request) {
 			defer func() { <-sem }()
 
 			it := row{UID: s.UID, Nickname: s.Nickname, Realm: s.Realm}
+			if s.NeedsLogin {
+				it.Error = "授权已撤销，请重新登录"
+				out[i] = it
+				return
+			}
 			a := p.cfg.Pool.AuthByUID(s.UID)
 			if a == nil {
 				it.Error = "account not loaded"

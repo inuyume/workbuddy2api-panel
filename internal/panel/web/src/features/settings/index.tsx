@@ -25,8 +25,8 @@ function ConfigField({spec,control}:{spec:Spec;control:Control<Values>}) {
   if(spec.kind==='switch') return <Field orientation="horizontal" className="self-center">{label}
     <Switch name={field.name} ref={field.ref} id={spec.path} checked={!!field.value} onCheckedChange={field.onChange}/>
   </Field>
-  if(spec.kind==='textarea') return <Field data-invalid={!!error} className="min-w-0 sm:col-span-2">{label}
-    <Textarea {...props} rows={8} className="font-mono text-xs" placeholder="留空则使用提示词文件或内置默认提示词…"/>
+  if(spec.kind==='textarea'||spec.kind==='aliases') return <Field data-invalid={!!error} className="min-w-0 sm:col-span-2">{label}
+    <Textarea {...props} rows={spec.kind==='aliases'?3:8} placeholder={spec.kind==='aliases'?'例如：claude-* = cn:glm-5.2':'留空则使用提示词文件或内置默认提示词…'}/>
     {error?<FieldError id={`${spec.path}-error`}>{error.message}</FieldError>:spec.hint && <FieldDescription>{spec.hint}</FieldDescription>}
   </Field>
   return <Field data-invalid={!!error} className="min-w-0">{label}
@@ -70,9 +70,11 @@ function ConfigForm({data}:{data:ConfigResponse}) {
     const msg=restart.length?`已保存。重启后生效：${restart.map(f=>f.label).join('、')}。`:'配置已保存并立即生效。'
     setNotice(msg);notify(msg)
     const current={...initial}
-    for(const f of changed) current[keyOf(f)]=values[keyOf(f)]
+    for(const f of changed) current[keyOf(f)]=f.kind==='secret'?'':values[keyOf(f)]
     setInitial(current);reset(current)
     void client.invalidateQueries({queryKey:['overview']})
+    void client.invalidateQueries({queryKey:['models']})
+    void client.invalidateQueries({queryKey:['generation-models']})
     void client.invalidateQueries({queryKey:['package-limit']})
     void client.invalidateQueries({queryKey:['prompt-effective']})
     await client.refetchQueries({queryKey:['config']})

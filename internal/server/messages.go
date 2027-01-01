@@ -5,14 +5,12 @@
 // （含 `web_search_tool_result` block）。把该协议壳做在网关侧，客户端只需把搜索
 // baseURL 指向 `<网关>/v1/search`，零代码改动即可用上本网关的搜索能力。
 //
-// 为什么不占用 `/v1/messages`：那是 Anthropic **模型对话**的标准路径，将来网关若要
-// 支持 Anthropic 协议的 chat 转发会与搜索冲突。搜索挂在 `/v1/search/messages`，
+// `/v1/messages` 是 Anthropic **模型对话**的标准路径。搜索挂在 `/v1/search/messages`，
 // 与 OpenAI 风格的 `/v1/search` 同前缀，语义清晰且互不干扰。
 //
 // 与真实 Anthropic 行为的差异（有意为之）：本端点**不做模型调用**。真实 Anthropic
 // 的 web_search 是 server tool，由模型决定何时搜、并生成带引用的自然语言回答；
-// 这里直接执行一次搜索并返回结构化结果块——因为网关没有模型，客户端（DSH）只从
-// 结果块里取 sources，不消费自然语言回答。
+// 这里直接执行一次搜索并返回结构化结果块，客户端（DSH）只从结果块里取 sources。
 package server
 
 import (
@@ -145,8 +143,8 @@ type messagesCitation struct {
 
 // messagesTextBlock 承载 citations 的文本块。
 type messagesTextBlock struct {
-	Type      string            `json:"type"`
-	Text      string            `json:"text"`
+	Type      string             `json:"type"`
+	Text      string             `json:"text"`
 	Citations []messagesCitation `json:"citations,omitempty"`
 }
 
@@ -158,13 +156,13 @@ type messagesUsage struct {
 
 // messagesResponse Anthropic Messages 响应。
 type messagesResponse struct {
-	ID           string `json:"id"`
-	Type         string `json:"type"`
-	Role         string `json:"role"`
-	Model        string `json:"model"`
-	Content      []any  `json:"content"`
-	StopReason   string `json:"stop_reason"`
-	StopSequence any    `json:"stop_sequence"`
+	ID           string        `json:"id"`
+	Type         string        `json:"type"`
+	Role         string        `json:"role"`
+	Model        string        `json:"model"`
+	Content      []any         `json:"content"`
+	StopReason   string        `json:"stop_reason"`
+	StopSequence any           `json:"stop_sequence"`
 	Usage        messagesUsage `json:"usage"`
 }
 

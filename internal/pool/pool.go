@@ -373,10 +373,14 @@ func (p *Pool) SyncToDir(auths []*auth.Auth) {
 	for _, a := range auths {
 		seen[a.UID] = true
 		p.upsertLocked(a)
+		if e := p.byUID[a.UID]; e.disabled && e.reason == revokedReason {
+			a.Retire()
+		}
 	}
 	changed := false
 	for uid := range p.byUID {
 		if !seen[uid] {
+			p.byUID[uid].a.Retire()
 			delete(p.byUID, uid)
 			changed = true
 		}
@@ -396,6 +400,7 @@ func (p *Pool) Remove(uid string) *auth.Auth {
 	if !ok {
 		return nil
 	}
+	e.a.Retire()
 	delete(p.byUID, uid)
 	p.dirty.Store(true)
 	p.saveLocked()
@@ -406,6 +411,9 @@ func (p *Pool) Remove(uid string) *auth.Auth {
 // 调用方必须已持有 p.mu；Add 与 SyncToDir 共用此 upsert 逻辑。
 func (p *Pool) upsertLocked(a *auth.Auth) {
 	if e, ok := p.byUID[a.UID]; ok {
+		if e.a != a {
+			e.a.Retire()
+		}
 		e.a = a // 保留 credits/cooling 状态
 		return
 	}

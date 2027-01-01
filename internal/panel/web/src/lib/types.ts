@@ -21,6 +21,8 @@ export interface Account extends Identity {
   paused?: boolean
   disabled?: boolean
   disabled_reason?: string
+  needs_login?: boolean
+  token_expires_at?: number
   cooling?: boolean
   cool_remaining_sec?: number
   cool_kind?: string
@@ -29,7 +31,8 @@ export interface Account extends Identity {
   reason?: string
   credits: number
   credits_total?: number
-  credits_expiry_buckets?: { date: string; remain: number }[]
+  credits_expiring?: number
+  credits_expiry_buckets?: { date: string; expires_at?: string; remain: number }[]
   credits_earliest_expiry?: string
   credits_earliest_remaining?: number
   checkin_done?: boolean
@@ -58,6 +61,7 @@ export interface Overview {
   accounts: Account[] | null
   model_locks: ModelLock[] | null
   balance_refresh_sec: number
+  expiring_soon_sec?: number
   balance_refreshed_at: string
 }
 

@@ -14,6 +14,7 @@ import (
 	"os"
 	"os/signal"
 	"path/filepath"
+	"sync"
 	"syscall"
 	"time"
 
@@ -34,7 +35,7 @@ import (
 )
 
 // appVersion 网关版本（fork 版：面板 + 任务体系），透出到 /panel/api/overview。
-const appVersion = "1.14.0-panel"
+const appVersion = "1.15.0-panel"
 
 // stateSibling 返回与 state 文件同目录的指定文件名路径（相对路径场景回落当前目录）。
 // SQLite 主库 workbuddy.db 与保留的 model.json / output_probes.json 均由此推导位置，
@@ -58,8 +59,8 @@ func main() {
 		if errors.Is(err, fs.ErrNotExist) {
 			// 首次运行：目录下没有配置 → 自动落一份推荐配置（含随机 api_key）再加载。
 			// 双击 exe / 裸跑 docker 即开，无需先手工复制样例。
-			if key, werr := WriteDefault(*cfgPath); werr == nil {
-				log.Printf("config %s 不存在，已生成推荐配置（api_key=%s，记录在该文件里，可自行修改）", *cfgPath, key)
+			if _, werr := WriteDefault(*cfgPath); werr == nil {
+				log.Printf("config %s 不存在，已生成推荐配置，请从该文件读取 api_key", *cfgPath)
 				cfg, err = Load(*cfgPath)
 			}
 			if err != nil {
@@ -160,6 +161,7 @@ func main() {
 	}
 
 	up := upstream.New()
+	up.OnSessionRevoked = p.DisableRevoked
 
 	// 积分保底的「收费」兜底判据：接上游模型目录的积分倍率表。本地实测台账无观测
 	// 时用它判收费——否则「没学过」恒等于「放行」，高价新模型会把触底号一笔打穿
@@ -286,6 +288,7 @@ func main() {
 		SanitizeFingerprints: cfg.Features.SanitizeBlacklistFingerprints,
 		RecordClientInfo:     cfg.Logging.RequestClientInfo,
 		HiddenModels:         livecfg.NormalizeHiddenModels(cfg.Models.Hidden),
+		ModelAliases:         cfg.Models.Aliases,
 		GlobalEnabled:        &globalEnabledInit,
 		PromptMode:           cfg.Prompt.Mode,
 		PromptText:           cfg.promptTextResolved,
@@ -337,6 +340,7 @@ func main() {
 		})
 	})
 
+	var configMu sync.Mutex
 	pn := panel.New(panel.Config{
 		Pool:        p,
 		Usage:       rec,
@@ -354,9 +358,20 @@ func main() {
 		ProbeFile:  stateSibling(cfg.StateFile, "output_probes.json"),
 		ConfigPath: *cfgPath,
 		LoadConfig: func() (any, error) {
-			return Load(*cfgPath)
+			configMu.Lock()
+			defer configMu.Unlock()
+			view, err := Load(*cfgPath)
+			if err != nil {
+				return nil, err
+			}
+			// The panel submits only changed fields. Never send saved credentials
+			// back to the browser (including to the package-detail limit query).
+			view.APIKey, view.Upstash.URL, view.Upstash.Token, view.Upstream.DeviceToken = "", "", "", ""
+			return view, nil
 		},
 		SaveConfig: func(raw []byte) ([]string, error) {
+			configMu.Lock()
+			defer configMu.Unlock()
 			return saveConfig(raw, *cfgPath, live, p, up, sch)
 		},
 		// 积分历史账本（只读展示；写入由上面的余额观察者完成）。
@@ -397,6 +412,7 @@ func main() {
 	server.SetChatLogOutput(io.MultiWriter(os.Stdout, pn.Logs()))
 
 	h := server.NewHandler(server.Config{
+		Version:      appVersion,
 		Pool:         p,
 		Upstream:     up,
 		APIKey:       cfg.APIKey,
@@ -408,6 +424,7 @@ func main() {
 		Live:         live,
 		Usage:        rec,
 		RequestLog:   requestLog,
+		MediaDB:      sqliteDB,
 		PromptMode:   cfg.Prompt.Mode,
 		PromptText:   cfg.PromptText,
 		// 来源记录开关经 livecfg 热生效；此处同时填静态字段，供 Live 为 nil 的
@@ -449,18 +466,24 @@ func main() {
 		// （长流式生成合法时长可达数分钟，全局 WriteTimeout 会误杀在途 SSE）。
 		IdleTimeout: 120 * time.Second,
 	}
+	// ListenAndServe returns as soon as Shutdown closes the listener. Wait for
+	// the active handlers before draining usage and closing their SQLite handle.
+	drained := make(chan struct{})
 	go func() {
+		defer close(drained)
 		<-ctx.Done()
-		p.Flush() // 信号触发：先落盘再做优雅停机
 		shutdownCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 		defer cancel()
-		_ = srv.Shutdown(shutdownCtx)
+		if err := srv.Shutdown(shutdownCtx); err != nil {
+			_ = srv.Close()
+		}
 	}()
 
 	log.Printf("workbuddy2api listening on %s (api_key=%v)，管理面板 http://127.0.0.1%s/panel/", cfg.Listen, cfg.APIKey != "", panelListenPath(cfg.Listen))
 	if err := srv.ListenAndServe(); err != nil && err != http.ErrServerClosed {
 		log.Fatalf("http: %v", err)
 	}
+	<-drained
 	log.Printf("bye")
 }
 
@@ -535,11 +558,21 @@ func saveConfig(raw []byte, path string, live *livecfg.Holder, p *pool.Pool, up 
 		return nil, fmt.Errorf("read current config: %w", err)
 	}
 	var cur, incoming map[string]any
-	if err := json.Unmarshal(oldRaw, &cur); err != nil {
-		cur = map[string]any{}
+	if err := json.Unmarshal(oldRaw, &cur); err != nil || cur == nil {
+		return nil, errors.New("current config is not a JSON object; refusing to overwrite it")
 	}
 	if err := json.Unmarshal(raw, &incoming); err != nil {
 		return nil, fmt.Errorf("parse submitted config: %w", err)
+	}
+	if incoming == nil {
+		return nil, errors.New("submitted config must be an object")
+	}
+	// 映射表是一次完整编辑；深合并会使用户删除的旧规则重新出现。
+	if models, ok := incoming["models"].(map[string]any); ok {
+		if _, updated := models["aliases"]; updated {
+			old, _ := cur["models"].(map[string]any)
+			delete(old, "aliases")
+		}
 	}
 	merged := mergeConfigMaps(cur, incoming)
 
@@ -602,6 +635,7 @@ func saveConfig(raw []byte, path string, live *livecfg.Holder, p *pool.Pool, up 
 		SanitizeFingerprints: newCfg.Features.SanitizeBlacklistFingerprints,
 		RecordClientInfo:     newCfg.Logging.RequestClientInfo,
 		HiddenModels:         livecfg.NormalizeHiddenModels(newCfg.Models.Hidden),
+		ModelAliases:         newCfg.Models.Aliases,
 		GlobalEnabled:        &globalEnabledNow,
 		PromptMode:           newCfg.Prompt.Mode,
 		PromptText:           newCfg.promptTextResolved,
@@ -682,6 +716,9 @@ func restartRequiredFields(oldCfg, newCfg *Config) []string {
 	// upstream.user_agent 在装配期写进 up.UserAgent（请求路径并发裸读），不做热改。
 	if changed(oldCfg != nil && eqStr(oldCfg.Upstream.UserAgent, newCfg.Upstream.UserAgent)) {
 		out = append(out, "upstream.user_agent")
+	}
+	if changed(oldCfg != nil && oldCfg.Upstream.PassthroughIP == newCfg.Upstream.PassthroughIP) {
+		out = append(out, "upstream.passthrough_ip")
 	}
 	// cn.chat_base 只在装配期写进 up.ChatBaseCN（请求路径并发裸读），不做热改。
 	if changed(oldCfg != nil && eqStr(oldCfg.CN.ChatBase, newCfg.CN.ChatBase)) {
