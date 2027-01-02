@@ -14,8 +14,19 @@ import (
 	"time"
 )
 
+const DefaultMaxPayloadBytes = 64 << 20
+
+// ChatLimit 按网关实例共享，独立于账号池的在途租约。
+type ChatLimit struct {
+	PerMin        int `json:"per_min"`
+	Burst         int `json:"burst"`
+	MaxConcurrent int `json:"max_concurrent"`
+}
+
 // Snapshot 一次读取的不可变配置视图。
 type Snapshot struct {
+	InboundChatLimit     ChatLimit
+	MaxPayloadBytes      int64
 	APIKey               string              // 网关/面板共同鉴权密钥；空 = 不鉴权
 	SoftCooldown         time.Duration       // 429 软冷却基数（<=0 时调用方回退内置默认）
 	SanitizeFingerprints bool                // 出站请求体指纹脱敏

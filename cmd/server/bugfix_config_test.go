@@ -14,6 +14,30 @@ import (
 	"github.com/linguo2625469/workbuddy2api-panel/internal/upstream"
 )
 
+func TestChatIngressHotConfig(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "config.json")
+	if err := os.WriteFile(path, []byte(`{}`), 0600); err != nil {
+		t.Fatal(err)
+	}
+	p := pool.New("")
+	defer p.Close()
+	up := upstream.New()
+	live := livecfg.New(livecfg.Snapshot{})
+	sch := scheduler.New(scheduler.Config{})
+	restart, err := saveConfig([]byte(`{"inbound_chat_limit":{"per_min":12,"burst":2,"max_concurrent":4},"server":{"max_payload_bytes":12345}}`), path, live, p, up, sch)
+	if err != nil || len(restart) != 0 {
+		t.Fatal(restart, err)
+	}
+	for _, bad := range []string{`{"inbound_chat_limit":{"burst":-1}}`, `{"server":{"max_payload_bytes":-1}}`} {
+		if _, err := saveConfig([]byte(bad), path, live, p, up, sch); err == nil {
+			t.Fatal("bad update accepted")
+		}
+	}
+	if snap := live.Load(); snap.InboundChatLimit != (livecfg.ChatLimit{PerMin: 12, Burst: 2, MaxConcurrent: 4}) || snap.MaxPayloadBytes != 12345 {
+		t.Fatal(snap)
+	}
+}
+
 func TestAliasRoutingReplacementAndValidation(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "config.json")
 	if err := os.WriteFile(path, []byte(`{"api_key":"key","models":{"hidden":["hidden"],"aliases":{"stale":"old"}}}`), 0600); err != nil {

@@ -180,7 +180,11 @@ func (p *Pool) Cooldown(uid string, kind CoolKind, d time.Duration, reason strin
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	if e, ok := p.byUID[uid]; ok && !e.a.Retired() {
-		e.until = time.Now().Add(d)
+		until := time.Now().Add(d)
+		if e.coolKind == CoolRetryAfter && time.Now().Before(e.until) && (kind == CoolSoft || kind == CoolRetryAfter && e.until.After(until)) {
+			return
+		}
+		e.until = until
 		e.coolKind = kind
 		e.reason = reason
 		// 非模型级冷却入口：清空会参与路由的模型级冷却，避免上一次
@@ -188,6 +192,17 @@ func (p *Pool) Cooldown(uid string, kind CoolKind, d time.Duration, reason strin
 		clearRoutingModelCooldownsLocked(e)
 		p.dirty.Store(true)
 	}
+}
+
+// RetryAfter lets an owner-bound video poll honor an explicit wait without
+// applying the unrelated credit floor or balance cooldown to a paid job.
+func (p *Pool) RetryAfter(uid string) time.Duration {
+	p.mu.RLock()
+	defer p.mu.RUnlock()
+	if e := p.byUID[uid]; e != nil && e.coolKind == CoolRetryAfter {
+		return max(0, time.Until(e.until))
+	}
+	return 0
 }
 
 // CooldownSoftForModel 429 的**模型级**软冷却入口（issue #31）：把该模型的冷却截止
@@ -207,6 +222,9 @@ func (p *Pool) CooldownSoftForModel(uid string, base time.Duration, resetAt time
 	defer p.mu.Unlock()
 	if e, ok := p.byUID[uid]; ok && !e.a.Retired() {
 		now := time.Now()
+		if e.coolKind == CoolRetryAfter && now.Before(e.until) && resetAt.IsZero() {
+			return
+		}
 		if !resetAt.IsZero() {
 			// 有上游重置时间：冷却截止 = min(resetAt, now+softRateMax)，不做指数放大。
 			if e.modelCooldowns == nil {
@@ -441,6 +459,9 @@ func (p *Pool) CooldownSoftRate(uid string, base time.Duration, resetAt time.Tim
 	defer p.mu.Unlock()
 	if e, ok := p.byUID[uid]; ok && !e.a.Retired() {
 		now := time.Now()
+		if e.coolKind == CoolRetryAfter && now.Before(e.until) {
+			return
+		}
 		if !resetAt.IsZero() {
 			e.until = p.cappedSoftUntilLocked(now, resetAt)
 		} else if e.coolKind != CoolSoft || !now.Before(e.until) {

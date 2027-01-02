@@ -138,8 +138,18 @@ func (s *ReqLogStore) run() {
 const insertReqLogSQL = `INSERT INTO request_logs(
 	time_ms, request_id, path, account, model, status, ok, outcome,
 	duration_ms, ttfb_ms, attempts, prompt_tokens, completion_tokens, total_tokens,
-	credit, credit_known, cache_hit_tokens, cache_miss_tokens, client_ip, user_agent
-) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`
+	credit, credit_known, cache_hit_tokens, cache_miss_tokens, client_ip, user_agent, failure_kind, failure_reason
+) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`
+
+func requestValues(e reqlog.Event) []any {
+	e = e.Sanitized()
+	return []any{
+		e.Time.UnixMilli(), e.RequestID, e.Path, e.Account, e.Model, e.Status, boolToInt(e.OK), e.Outcome,
+		e.DurationMs, e.TTFBMs, e.Attempts, e.PromptTokens, e.CompletionTokens, e.TotalTokens,
+		e.Credit, boolToInt(e.HasCredit), e.CacheHitTokens, e.CacheMissTokens, e.ClientIP, e.UserAgent,
+		e.FailureKind, e.FailureReason,
+	}
+}
 
 func (s *ReqLogStore) flushBatch(events []reqlog.Event) {
 	if len(events) == 0 || s.db == nil {
@@ -159,15 +169,10 @@ func (s *ReqLogStore) flushBatch(events []reqlog.Event) {
 		return
 	}
 	for _, e := range events {
-		t := e.Time
-		if t.IsZero() {
-			t = time.Now()
+		if e.Time.IsZero() {
+			e.Time = time.Now()
 		}
-		_, err = stmt.ExecContext(ctx,
-			t.UnixMilli(), e.RequestID, e.Path, e.Account, e.Model, e.Status, boolToInt(e.OK), e.Outcome,
-			e.DurationMs, e.TTFBMs, e.Attempts, e.PromptTokens, e.CompletionTokens, e.TotalTokens,
-			e.Credit, boolToInt(e.HasCredit), e.CacheHitTokens, e.CacheMissTokens, e.ClientIP, e.UserAgent,
-		)
+		_, err = stmt.ExecContext(ctx, requestValues(e)...)
 		if err != nil {
 			_ = stmt.Close()
 			_ = tx.Rollback()
@@ -218,7 +223,7 @@ func (s *ReqLogStore) prune() {
 		return
 	}
 	if s.opts.MaxBytes > 0 && used > s.opts.MaxBytes {
-		err := s.db.sql.QueryRowContext(ctx, `SELECT count(*),coalesce(sum(128 + length(CAST((request_id||path||account||model||outcome||client_ip||user_agent) AS BLOB))),0) FROM request_logs`).Scan(&count, &logBytes)
+		err := s.db.sql.QueryRowContext(ctx, `SELECT count(*),coalesce(sum(128 + length(CAST((request_id||path||account||model||outcome||client_ip||user_agent||failure_kind||failure_reason) AS BLOB))),0) FROM request_logs`).Scan(&count, &logBytes)
 		if err != nil {
 			s.setErr(err)
 			return
@@ -255,10 +260,16 @@ func (s *ReqLogStore) Read(limit int, f reqlog.Filter) ([]reqlog.Event, error) {
 	if limit > 1000 {
 		limit = 1000
 	}
+	return s.db.RequestLogs(context.Background(), limit, f)
+}
+
+// RequestLogs also serves bounded exports, independent of the UI page size.
+func (d *DB) RequestLogs(ctx context.Context, limit int, f reqlog.Filter) ([]reqlog.Event, error) {
+	limit = max(1, min(limit, MaxHistoryRows+1))
 	var sb strings.Builder
 	sb.WriteString(`SELECT time_ms, request_id, path, account, model, status, ok, outcome,
 		duration_ms, ttfb_ms, attempts, prompt_tokens, completion_tokens, total_tokens,
-		credit, credit_known, cache_hit_tokens, cache_miss_tokens, client_ip, user_agent
+		credit, credit_known, cache_hit_tokens, cache_miss_tokens, client_ip, user_agent, failure_kind, failure_reason
 		FROM request_logs WHERE 1=1`)
 	args := make([]any, 0, 12)
 	if f.Outcome != "" {
@@ -279,6 +290,9 @@ func (s *ReqLogStore) Read(limit int, f reqlog.Filter) ([]reqlog.Event, error) {
 	addLike("model", f.Model)
 	addLike("client_ip", f.ClientIP)
 	addLike("user_agent", f.UserAgent)
+	for _, term := range strings.Fields(f.Query) {
+		addLike(`account||' '||model||' '||client_ip||' '||user_agent||' '||request_id||' '||path||' '||failure_kind||' '||failure_reason`, term)
+	}
 	if !f.From.IsZero() {
 		sb.WriteString(` AND time_ms >= ?`)
 		args = append(args, f.From.UnixMilli())
@@ -290,9 +304,9 @@ func (s *ReqLogStore) Read(limit int, f reqlog.Filter) ([]reqlog.Event, error) {
 	sb.WriteString(` ORDER BY time_ms DESC, id DESC LIMIT ?`)
 	args = append(args, limit)
 
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	ctx, cancel := context.WithTimeout(ctx, 5*time.Second)
 	defer cancel()
-	rows, err := s.db.sql.QueryContext(ctx, sb.String(), args...)
+	rows, err := d.sql.QueryContext(ctx, sb.String(), args...)
 	if err != nil {
 		return nil, fmt.Errorf("query request_logs: %w", err)
 	}
@@ -309,13 +323,14 @@ func (s *ReqLogStore) Read(limit int, f reqlog.Filter) ([]reqlog.Event, error) {
 			&ms, &e.RequestID, &e.Path, &e.Account, &e.Model, &e.Status, &ok, &e.Outcome,
 			&e.DurationMs, &e.TTFBMs, &e.Attempts, &e.PromptTokens, &e.CompletionTokens, &e.TotalTokens,
 			&e.Credit, &ck, &e.CacheHitTokens, &e.CacheMissTokens, &e.ClientIP, &e.UserAgent,
+			&e.FailureKind, &e.FailureReason,
 		); err != nil {
 			return nil, err
 		}
 		e.Time = time.UnixMilli(ms)
 		e.OK = ok != 0
 		e.HasCredit = ck != 0
-		out = append(out, e)
+		out = append(out, e.Sanitized())
 	}
 	return out, rows.Err()
 }

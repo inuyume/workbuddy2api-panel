@@ -15,7 +15,7 @@ export class APIError extends Error {
   constructor(public status: number, message: string) { super(message) }
 }
 
-async function request<T>(path: string, init: RequestInit, credential = key): Promise<T> {
+async function authorizedFetch(path: string, init: RequestInit, credential = key) {
   const headers = new Headers()
   if (credential) headers.set('Authorization', `Bearer ${credential}`)
   if (typeof init.body === 'string') headers.set('Content-Type', 'application/json')
@@ -30,7 +30,22 @@ async function request<T>(path: string, init: RequestInit, credential = key): Pr
     const result = await response.json().catch(() => null)
     throw new APIError(response.status, result?.error?.message || result?.error || `请求失败 (HTTP ${response.status})`)
   }
-  return response.json()
+  return response
+}
+
+async function request<T>(path: string, init: RequestInit, credential = key): Promise<T> {
+  return (await authorizedFetch(path,init,credential)).json()
+}
+
+export async function downloadHistory(kind:'tasks'|'requests', params:URLSearchParams) {
+  const response=await authorizedFetch(`history/export?kind=${kind}&${params}`,{})
+  const file=await response.blob()
+  if (!file.size) { notify('所选范围没有可导出的记录','info');return }
+  const link=document.createElement('a')
+  link.href=URL.createObjectURL(file)
+  link.download=`${kind}-${new Date().toISOString().slice(0,10)}.ndjson`
+  link.click()
+  setTimeout(()=>URL.revokeObjectURL(link.href),30000)
 }
 
 export const get = <T>(path: string, signal?: AbortSignal) => request<T>(path, {signal})

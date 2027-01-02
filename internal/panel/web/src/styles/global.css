@@ -182,7 +182,15 @@
 [data-slot=toast-description], [data-slot=toast-title] { overflow-wrap:anywhere }
 [data-slot=chart] .recharts-surface:focus-visible { outline:2px solid var(--ring); outline-offset:2px; }
 [data-slot].transition-all { transition-property:color, background-color, border-color, opacity, transform, box-shadow; }
+@media (min-width:640px) {
+  .history-filters:has(input[type=datetime-local]), .history-filters:has(input[type=datetime-local]) > .toolbar { align-items:flex-end }
+  .history-filters + .data-grid :is(td,th) { padding-inline:.35rem }
+  .history-filters + .data-grid td:not([data-align]) { white-space:normal; overflow-wrap:anywhere }
+}
 @media (max-width: 639px) {
+  .history-filters > :is([data-slot=input-group],[data-slot=input]) { flex-basis:100% }
+  .history-filters:has(input[type=datetime-local]) > .toolbar { flex-basis:100% }
+  .data-grid[data-compact] td:has(details) { grid-column:1/-1 }
   .credit-overview [data-slot=card-header] .toolbar { gap:.125rem }
   .credit-overview [data-slot=card-header] :is(button,a) { padding-inline:.5rem; font-size:13px }
   .credit-overview [data-slot=card-content] { gap:.875rem }

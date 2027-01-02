@@ -4,9 +4,7 @@
 // token 刷新 / 错误策略 / 轮转退避），与 chat 路径共享同一套账号健康语义——搜索
 // 失败同样会按 Kind 冷却或熔断对应账号。
 //
-// 对外只暴露一个协议入口：POST /v1/search/messages（Anthropic Messages 兼容形态，
-// 见 messages.go）。不再提供自创的 OpenAI 风格 /v1/search——OpenAI 没有该端点，
-// 任何 OpenAI 系客户端都不会调用它，多一个入口只是多一份要维护的契约。
+// 搜索 provider、REST、MCP 与托管搜索共用此路径。
 package server
 
 import (
@@ -15,7 +13,6 @@ import (
 	"net/http"
 	"strings"
 
-	"github.com/linguo2625469/workbuddy2api-panel/internal/logfmt"
 	"github.com/linguo2625469/workbuddy2api-panel/internal/session"
 	"github.com/linguo2625469/workbuddy2api-panel/internal/upstream"
 )
@@ -26,6 +23,7 @@ const searchToolLabel = "WorkBuddy搜索工具"
 
 // searchFailure 轮转全部失败后的出口状态（由调用方渲染成对应协议的错误形态）。
 type searchFailure struct {
+	code   string
 	status int
 	msg    string
 	hint   string
@@ -73,47 +71,20 @@ func (h *Handler) runSearch(ctx context.Context, query string, maxResults int, m
 			}
 			continue
 		}
-		// token 临近过期先刷新：搜索与 chat 共用同一 accessToken，把过期 token
-		// 打到搜索端点会换回 401，被 applyErrorPolicy 当账号故障处置、误伤健康号。
-		if acct.NeedsRefresh(h.cfg.RefreshSkew) {
-			if rerr := h.cfg.Upstream.RefreshToken(acct); rerr != nil {
-				h.cfg.Pool.Release(acct.UID)
-				if upstream.Revoked(rerr) {
-					h.cfg.Pool.DisableRevoked(acct)
-					return nil, &searchFailure{status: 503, msg: "upstream session revoked; please sign in again"}
-				}
-				lastErr = rerr
-				var ue *upstream.Error
-				if errors.As(rerr, &ue) {
-					lastStatus, lastKind = ue.Status, ue.Kind
-					h.applyErrorPolicy(acct.UID, ue.Kind, ue.Msg, "", ue)
-				} else {
-					h.cfg.Pool.NoteFailures(acct.UID)
-					lastStatus = http.StatusServiceUnavailable
-				}
-				if !rotateBackoff(i, ctx) {
-					break
-				}
-				continue
-			}
-		}
-
-		// 记账：搜索没有 chatStat，账号信息直接写进 trace，面板才能看出「这次搜索用了哪个号」。
-		if tr := requestTraceFromContext(ctx); tr != nil {
-			tr.account = logfmt.Label(acct.UID, acct.NicknameValue())
-		}
-		// meta 在循环外构造（会话头透传 + 轮级聚合键），此处直接复用：
-		// 同一次搜索的换号重试属于同一请求，必须复用同一组会话 ID。
-		out, serr := h.cfg.Upstream.Search(ctx, acct, query, maxResults, meta)
+		var out *upstream.SearchOutcome
+		serr, stop := h.callAccount(ctx, acct, "", true, func() error {
+			var err error
+			out, err = h.cfg.Upstream.Search(ctx, acct, query, maxResults, meta)
+			return err
+		})
 		h.cfg.Pool.Release(acct.UID)
+		if stop != nil {
+			return nil, &searchFailure{status: stop.status, code: stop.code, msg: stop.message}
+		}
 		if serr == nil {
 			return out, nil
 		}
 		lastErr = serr
-		if upstream.Revoked(serr) {
-			h.cfg.Pool.DisableRevoked(acct)
-			return nil, &searchFailure{status: 503, msg: "upstream session revoked; please sign in again"}
-		}
 		var ue *upstream.Error
 		if errors.As(serr, &ue) {
 			lastStatus, lastKind = ue.Status, ue.Kind
@@ -123,6 +94,7 @@ func (h *Handler) runSearch(ctx context.Context, query string, maxResults int, m
 		} else {
 			// 传输层故障（非上游业务返回）：只喂连败计数，不按业务错误罚。
 			h.cfg.Pool.NoteFailures(acct.UID)
+			lastKind = upstream.ErrNone
 			lastStatus = http.StatusServiceUnavailable
 		}
 		if !rotateBackoff(i, ctx) {
@@ -138,6 +110,7 @@ func (h *Handler) runSearch(ctx context.Context, query string, maxResults int, m
 	hint := upstream.NoHealthyAccountHint()
 	if lastErr == nil {
 		return nil, &searchFailure{
+			code:   "no_healthy_account",
 			status: http.StatusServiceUnavailable,
 			msg:    "all accounts are temporarily unavailable, please retry later",
 			hint:   hint,
@@ -161,7 +134,7 @@ func (h *Handler) runSearch(ctx context.Context, query string, maxResults int, m
 	}
 	return nil, &searchFailure{
 		status: status,
-		msg:    lastErr.Error(),
+		msg:    "upstream search failed",
 		hint:   hint,
 	}
 }

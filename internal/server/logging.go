@@ -392,8 +392,11 @@ type requestTraceKey struct{}
 
 // requestTrace 在一次 chat 请求内共享标识与最终统计，ServeHTTP 出口统一记账。
 type requestTrace struct {
-	id    string
-	start time.Time
+	header    http.Header
+	refreshed map[string]bool
+	failure   string
+	id        string
+	start     time.Time
 	// path 实际请求路径（chat / search / search messages）。此前 Path 在 event() 里
 	// 硬编码为 /v1/chat/completions，搜索接入后必须按真实路径记账。
 	path string
@@ -414,8 +417,10 @@ func (t *requestTrace) captureClientInfo(r *http.Request) {
 	if t == nil || r == nil {
 		return
 	}
-	t.clientIP = clientIPForLog(r)
-	t.userAgent = logfmt.Truncate(r.UserAgent(), maxUserAgentLen)
+	if ip := clientIPForLog(r); net.ParseIP(ip) != nil {
+		t.clientIP = ip
+	}
+	t.userAgent = reqlog.SafeLabel(logfmt.Truncate(r.UserAgent(), maxUserAgentLen))
 }
 
 // clientIPForLog 提取用于日志展示的客户端 IP。
@@ -487,7 +492,9 @@ func (t *requestTrace) event(status int) reqlog.Event {
 	}
 	if t.stat != nil {
 		s := t.stat
-		e.Account = logfmt.Label(s.uid, s.nick)
+		if s.uid != "" && (t.account == "" || t.failure == "") {
+			e.Account = logfmt.Label(s.uid, s.nick)
+		}
 		// chat 路径以 stat 的模型为准（覆盖 trace.model）。
 		e.Model = s.model
 		e.Outcome = s.outcome
@@ -503,6 +510,9 @@ func (t *requestTrace) event(status int) reqlog.Event {
 	}
 	e.ClientIP = t.clientIP
 	e.UserAgent = t.userAgent
+	if e.Outcome == "" && t.failure != "" {
+		e.Outcome = reqlog.OutcomeHTTPError
+	}
 	if e.Outcome == "" {
 		if status >= 200 && status < 300 {
 			e.Outcome = reqlog.OutcomeSuccess
@@ -511,7 +521,29 @@ func (t *requestTrace) event(status int) reqlog.Event {
 		}
 	}
 	e.OK = status >= 200 && status < 300 && e.Outcome == reqlog.OutcomeSuccess
-	return e
+	if !e.OK {
+		e.FailureKind = t.failure
+		if e.Outcome == reqlog.OutcomeInterrupted {
+			e.FailureKind = "interrupted"
+		}
+		if reqlog.FailureReason(e.FailureKind) == "" {
+			switch {
+			case e.Outcome == reqlog.OutcomeStreamError:
+				e.FailureKind = "upstream_stream"
+			case status == 401:
+				e.FailureKind = "invalid_api_key"
+			case status == 413:
+				e.FailureKind = "request_too_large"
+			case status == 429:
+				e.FailureKind = "soft_rate"
+			case status >= 500:
+				e.FailureKind = "gateway_error"
+			default:
+				e.FailureKind = "invalid_request_error"
+			}
+		}
+	}
+	return e.Sanitized()
 }
 
 // responseObserver 捕获 handler 实际写出的 HTTP 状态，同时保留 Flusher/Unwrap，
@@ -577,7 +609,7 @@ func logChatRowEx(ttfb, total time.Duration, model, mode, uid, nick string, stat
 		return
 	}
 	seq := chatSeq.Add(1)
-	model = logfmt.Pad(logfmt.Truncate(model, chatModelWidth), chatModelWidth)
+	model = logfmt.Pad(logfmt.Truncate(reqlog.SafeID(model), chatModelWidth), chatModelWidth)
 	// 账号标签只补不截：超宽时宁可让该行变宽，也不丢昵称信息（昵称是排查的主线索）。
 	acct := logfmt.Pad(logfmt.Label(uid, nick), chatAcctWidth)
 	tokField := "-"

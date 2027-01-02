@@ -12,6 +12,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/linguo2625469/workbuddy2api-panel/internal/livecfg"
 	"github.com/linguo2625469/workbuddy2api-panel/internal/pool"
 	"github.com/linguo2625469/workbuddy2api-panel/internal/prompt"
 )
@@ -48,7 +49,9 @@ type Config struct {
 		RequestClientInfo bool `json:"request_client_info"`
 	} `json:"logging"`
 
-	Server struct {
+	InboundChatLimit livecfg.ChatLimit `json:"inbound_chat_limit"`
+	Server           struct {
+		MaxPayloadBytes int64 `json:"max_payload_bytes"`
 		// ReadTimeout 入站请求读取（含 body 上传）总时长上限（issue #100）。
 		// http.Server 的 ReadTimeout 覆盖整个请求读取：大上下文/文件块请求经
 		// 反代链转发时上传可超过旧固定值 60s，被掐后客户端拿到
@@ -283,6 +286,7 @@ func Default() *Config {
 	c.Cooldown.SoftRate = "600s"
 	c.Cooldown.SoftRateMax = "2h"
 	c.Server.ReadTimeout = "300s"
+	c.Server.MaxPayloadBytes = livecfg.DefaultMaxPayloadBytes
 	c.Panel.PackageDetailLimit = 5
 	c.Logging.RequestArchiveEnabled = true
 	c.Logging.RequestRetentionDays = 7
@@ -521,6 +525,15 @@ func (c *Config) normalize() error {
 	}
 	// 入站读取上限（issue #100）：空值回落默认 300s；"0" 合法（不限制）；
 	// 负值无语义，fail fast（静默钳 0 会把保护悄悄关掉）。
+	if l := c.InboundChatLimit; l.PerMin < 0 || l.Burst < 0 || l.MaxConcurrent < 0 {
+		return fmt.Errorf("inbound_chat_limit: 各项必须为非负整数")
+	}
+	if c.Server.MaxPayloadBytes < 0 {
+		return fmt.Errorf("server.max_payload_bytes: 不能为负数")
+	}
+	if c.Server.MaxPayloadBytes == 0 {
+		c.Server.MaxPayloadBytes = livecfg.DefaultMaxPayloadBytes
+	}
 	if c.Server.ReadTimeout == "" {
 		c.Server.ReadTimeout = "300s"
 	}

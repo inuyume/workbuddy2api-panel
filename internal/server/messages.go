@@ -275,6 +275,9 @@ func (h *Handler) messages(w http.ResponseWriter, r *http.Request) {
 
 	out, fail := h.runSearch(r.Context(), query, 0, searchMetaFromRequest(r))
 	if fail != nil {
+		if tr := requestTraceFrom(r); tr != nil && tr.failure == "" {
+			tr.failure = fail.code
+		}
 		// Anthropic 错误类型映射：限流用 rate_limit_error，其余用 api_error，
 		// 与真实 Anthropic 的错误词表保持可识别。
 		errType := "api_error"

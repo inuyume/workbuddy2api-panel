@@ -175,6 +175,31 @@ func TestVideoRestartOwnershipAndChargeOnce(t *testing.T) {
 	}
 }
 
+func TestSignedVideoURLsNeverPersistOrRecharge(t *testing.T) {
+	cfg := recoveryConfig(t)
+	var submits, polls atomic.Int32
+	cfg.Upstream = newSearchUpstream(t, func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/v2/videos/generations" {
+			submits.Add(1)
+		} else if r.URL.Path == "/v2/videos/tasks" {
+			polls.Add(1)
+		} else {
+			t.Error(r.URL.Path)
+		}
+		io.WriteString(w, `{"id":"paid","status":"completed","video_url":"https://cdn.example.org/file?signature=PRIVATE","usage":{"credit":2},"prompt":"PRIVATE"}`)
+	})
+	h := NewHandler(cfg)
+	for _, w := range []*httptest.ResponseRecorder{gatewayRequest(h, "POST", "/v1/videos", `{"prompt":"PRIVATE"}`), gatewayRequest(h, "GET", "/v1/videos/paid", "")} {
+		if w.Code != 200 || !strings.Contains(w.Body.String(), "signature=") {
+			t.Fatal(w.Code, w.Body)
+		}
+	}
+	task, err := cfg.MediaDB.Video(context.Background(), "paid")
+	if err != nil || strings.Contains(string(task.Result), "PRIVATE") || strings.Contains(jsonText(cfg.RequestLog.Snapshot()), "PRIVATE") || submits.Load() != 1 || polls.Load() != 1 || cfg.Usage.Snapshot(0, nil).Totals.Credits != 2 {
+		t.Fatal(task, err, submits.Load(), polls.Load())
+	}
+}
+
 func TestMCPStatelessHTTP(t *testing.T) {
 	cfg := compatPoolConfig()
 	cfg.APIKey = "key"

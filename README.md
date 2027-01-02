@@ -23,7 +23,7 @@
 
 - **项目渊源**：
   - 原始项目为 `Sliverkiss/workbuddy2api`（已删库）。
-  - 直接上游为 [`linguo2625469/workbuddy2api-panel`](https://github.com/linguo2625469/workbuddy2api-panel)，该仓库于 **2026-10-21** 声明停止维护（原版最后一个提交 `73a7560`，面板版本 `1.13.0-panel`；本分支当前版本为 `1.15.0-panel`）。停更原因（上游收紧非官方客户端反代、作者精力有限、非法转卖泛滥）其声明依然适用于整个行业现状，请自行评估账号风控风险。
+  - 直接上游为 [`linguo2625469/workbuddy2api-panel`](https://github.com/linguo2625469/workbuddy2api-panel)，该仓库于 **2026-10-21** 声明停止维护（原版最后一个提交 `73a7560`，面板版本 `1.13.0-panel`；本分支当前版本为 `1.15.1-panel`）。停更原因（上游收紧非官方客户端反代、作者精力有限、非法转卖泛滥）其声明依然适用于整个行业现状，请自行评估账号风控风险。
   - 当前仓库 [`inuyume/workbuddy2api-panel`](https://github.com/inuyume/workbuddy2api-panel) 是在 `linguo2625469` 停更基线之上继续独立演进的个人维护分支。
 - **维护方式披露**：本仓库近期代码修改、测试与文档更新由 AI 编码助手辅助完成，合并与发布由仓库所有者决定。
 - **许可证**：保持 **MIT License**（详见文末）。
@@ -41,6 +41,7 @@
 | 阶段 4：对话协议 | 已实现 | 增加 Anthropic Messages、OpenAI Responses、Token 本地估算、模型别名、函数调用与托管搜索，共用账号调度、用量统计和错误处理。 |
 | 阶段 5：联网与媒体 | 已实现 | 搜索、网页读取、图片生成与编辑、异步视频任务、生成模型目录和无状态 MCP 工具接口。视频任务归属和回执写入 SQLite。 |
 | 阶段 6：运维与面板 | 已实现 | 首页双色积分条、按账号查看临期余额、明细表对齐和移动端排序、单账号保活、撤销授权停用、刷新写回保护、后台任务并发控制和日志隐私设置。 |
+| 稳定性与排障 | 已实现（`v1.15.1`） | 三协议共享入站保护，明确的上游鉴权与账号限制处置，SQLite 请求失败原因、任务历史筛选和脱敏导出。 |
 
 ## 使用声明（必读）
 
@@ -136,7 +137,7 @@ WorkBuddy2API 是一个自托管的多账号网关，接入腾讯 CodeBuddy / Wo
 - **全账号扫描**：一键拉取每个账号未完成且支持自动化的成长任务（含小程序口径合并）；
 - **执行队列**：按账号排队执行——账号内串行（与单任务/一键全做共用互斥锁，重复点击返回 409 而不会并发跑两遍），账号间可选并发（1–3），每条进度实时更新；
 - **日志分频道**：运行日志支持按「任务 / 对话 / 系统」频道筛选，避免对话日志淹没任务结果；
-- **任务执行记录入库**：签到、活跃上报、Token 保活的每次执行结果（`success` / `skipped` / `failed` 与原因）异步写入 SQLite `task_runs` 表，可通过 `GET /panel/api/storage` 查询最近记录。
+- **任务执行记录入库**：签到、活跃上报、Token 保活以及余额刷新失败等事件异步写入 SQLite `task_runs`。在「运行日志 → 任务历史」按时间、账号、任务类型、结果筛选和导出。这里展示的是调度器实际记录的事件，未记录的任务不推算为成功。
 
 ## 架构总览
 
@@ -328,16 +329,16 @@ curl -s http://localhost:7863/v1/search/messages \
     └── request-logs/                  # 首次迁移后目录保留，内部为 requests-*.jsonl.migrated-bak
 ```
 
-### 数据库 Schema（`PRAGMA user_version = 2`）
+### 数据库 Schema（`PRAGMA user_version = 3`）
 
-从 `1.14.0-panel` 升级时，沿用现有 `data/workbuddy.db` 即可。首次启动自动在事务中补建视频任务表及索引，保留原有用量、积分、请求日志和旧文件迁移标记。无需手动执行 SQL。
+从 `v1.15.0`（schema 2）或更早版本升级时，沿用现有 `data/workbuddy.db` 即可。启动在事务中按需补表、索引及 `request_logs.failure_kind` / `failure_reason` 两列，旧行缺少原因时显示「—」。保留用量、积分、请求记录、任务归属和旧文件迁移标记。`config.json`、`auths/*.json` 仍用文件，无需重导账号。
 
 | 表名 | 内容 | 说明 |
 |---|---|---|
 | `kv_blobs` | `namespace` 主键 + JSON `payload` + `updated_at_ms` | 三个命名空间：`pool_state`（池账号冷却/熔断/积分快照/排程游标）、`usage_buckets`（小时桶 + 日桶用量聚合）、`credit_history`（积分变动流水 + 余额基线快照） |
-| `request_logs` | 请求元数据行（`id` 自增 + 20 个指标列） | 仅存时间、请求 ID、路径、账号标签、模型、状态码、结果、耗时、token 计数、积分、缓存命中、来源 IP 与 UA；**绝不写入提示词、响应正文或任何凭证**。按 `time_ms`、`request_id`、`(outcome, time_ms)` 建索引 |
+| `request_logs` | 请求元数据、失败类别和简短原因 | 时间、请求 ID、路径、账号标签、模型、状态码、结果、耗时、token 计数、积分、缓存命中、可选来源 IP 与 UA。失败说明仅来自本地类别表，不保存上游错误原文。按 `time_ms`、`request_id`、`(outcome, time_ms)` 建索引 |
 | `task_runs` | 定时任务执行记录（`started_at_ms` / `task_type` / `uid` / `status` / `detail`） | 由调度器非阻塞队列异步写入签到、活跃上报、Token 保活的逐账号执行结果，供运维回溯 |
-| `media_tasks` | 视频 `task_id`、提交账号 UID、带地区的模型、状态、回执、更新时间 | 只保留查询所需字段、计费数据与结果 URL；不写入输入图片、原始提示词或账号凭证。下载 URL 可能带临时签名 |
+| `media_tasks` | 视频 `task_id`、提交账号 UID、带地区的模型、状态、回执、更新时间 | 仅保留规范化回执和计费字段。带签名参数的下载链接仅随本次响应返回，后续按原任务 ID 回查，媒体回执不进入历史导出。 |
 | `storage_meta` | `key` / `value` 元数据键值 | 记录一次性迁移标记（如 `legacy_files_migrated_v1`）等元信息 |
 
 ### 性能与一致性设计
@@ -390,7 +391,11 @@ curl -s http://localhost:7863/v1/search/messages \
 | `auth_dir` | `./auths` | 否（需重启） | 账号凭证文件目录 |
 | `state_file` | `./data/state.json` | 否（需重启） | **仅用于推导数据目录**：SQLite 数据库位置为同目录 `workbuddy.db`；同名 JSON 不再写入 |
 | `dns_servers` | `[]` | 否（需重启） | 出站解析专用 DNS 服务器列表（IPv4 地址数组，按序尝试）；为空用系统解析器。Android / 无 `/etc/resolv.conf` 环境必配，否则 Go 解析器会退回 `127.0.0.1:53` |
-| `server.read_timeout` | `300s` | 否（需重启） | 入站请求 body 读取总超时；`0` = 不限。网关已**不设请求体字节上限**（大上下文不会被网关 413 截断），但受该读取超时约束 |
+| `server.read_timeout` | `300s` | 否（需重启） | 入站请求 body 读取总超时；`0` = 不限 |
+| `server.max_payload_bytes` | `67108864` | **是** | 三协议单次原始 JSON 字节上限，包含图片 Base64、历史消息和工具定义；缺省或 `0` 使用 64 MiB |
+| `inbound_chat_limit.per_min` | `0` | **是** | 三协议合计每分钟补充的令牌数，`0` 关闭速率限制 |
+| `inbound_chat_limit.burst` | `0` | **是** | 令牌桶容量，`0` 使用 `per_min`；关闭速率限制时不生效 |
+| `inbound_chat_limit.max_concurrent` | `0` | **是** | 每个网关实例的在途对话总数，`0` 不限；与 `pool.max_in_flight*` 的账号租约分别生效 |
 | `panel.package_detail_limit` | `5` | **是**（新请求） | 积分构成页每账号默认展示的最近到期包数 |
 | `logging.request_archive_enabled` | `true` | 否（需重启） | 是否把请求元数据写入 SQLite `request_logs` 表（关掉仍保留内存中最近 100 条指标） |
 | `logging.request_retention_days` | `7` | 否（需重启） | 请求日志保留天数，后台定期删除超期记录 |
@@ -466,9 +471,24 @@ curl -s http://localhost:7863/v1/search/messages \
 | `WB2A_PROMPT_MODE` / `WB2A_PROMPT_FILE` | `prompt.mode` / `prompt.file`（若 `config.json` 里写了 `prompt.text`，内联 `text` 仍优先生效） |
 | `WB2A_EXPIRING_SOON` / `WB2A_PREFER_EXPIRING` | `pool.expiring_soon` / `pool.prefer_expiring` |
 
-> 旧文档中提到的 `WB2A_MAX_BODY_MB` 已随请求体大小限制一并移除，设置无效。
+> 请求体上限使用 `server.max_payload_bytes`，旧环境变量 `WB2A_MAX_BODY_MB` 无效。
 
 ## 核心行为语义
+
+### 三协议共享入口保护
+
+在「系统配置 → 对话入口保护」热改，或在配置文件中设置，例如：
+
+```json
+{
+  "inbound_chat_limit": {"per_min": 60, "burst": 8, "max_concurrent": 4},
+  "server": {"max_payload_bytes": 67108864}
+}
+```
+
+此例中 `/v1/chat/completions`、`/v1/messages`、`/v1/responses` 合计每秒补充 1 个令牌，最多积攒 8 个，最多同时处理 4 个对话。各项必须为非负整数。网关先校验 API Key，再检查并发和速率，最后才读取请求、转换协议和选号。限流返回 `429` 和 `Retry-After`（秒）；已知长度超限直接 `413`，分块上传或无 `Content-Length` 同样按实际字节检查。Messages 使用 `rate_limit_error` / `request_too_large`，Chat 和 Responses 使用 OpenAI 错误信封。
+
+一个入站请求只占一个名额，包含内部轮转、鉴权重试、托管工具和续轮；SSE 到结束或断开才释放。独立搜索、媒体、MCP、`count_tokens` 不消耗此桶。单账号并发仍由账号池独立控制。
 
 ### 系统提示词体系与内容误报处理
 
@@ -505,18 +525,20 @@ DeepSeek 系上游模型原生工具调用语法是带全角竖线 `｜｜` 分�
 
 ### 错误分类与账号处置
 
-上游返回非 2xx 或业务错误信封时，统一在 `internal/upstream/client.go` 的 `Classify` 中一次分类，经 `applyErrorPolicy` 落到账号池状态机：
+对话、搜索、媒体 REST 和 MCP 工具共用上游错误分类与账号处置。只有**下游密钥错误**才向调用方返回 `401`。普通上游 `401`（包括 HTML、仅 `invalid_token`）返回 `502 upstream_auth`，不刷新、不停用、不换号。明确撤销的凭证停用并标记「需重新登录」。
+
+只有在上游明确以 HTTP `401` 拒绝过期访问凭证（例如 `access_token_expired` 或 Bearer 挑战明确说明过期），且尚未收到流、结果或计费信息时，对话、搜索、网页读取和只读查询才可在**同一账号**刷新后重试一次。复用按账号单飞、凭证代际检查和原子写回；本次已预刷、刷新失败、重试再报 `401` 均不继续刷新。图片生成、编辑、视频提交发出后不自动重放，包括托管工具和 MCP。传输使用标准 Go TLS。
 
 | 分类 | 触发条件（优先级从高到低） | 账号处置 | 是否换号 |
 |---|---|---|---|
 | `ErrModelBlocked` | `11102`（400/404）/ `11158` 等模型无权限/不存在 | 写入 `(账号, 模型)` 负缓存避让，不污染其他模型 | 是 |
 | `ErrHardCredit` | HTTP 402；或 HTTP 429 + `code=14018`；或 body 余额不足词 | 硬冷却到**次日 04:00**（本地时区），签到/余额恢复解冻 | 是 |
-| `ErrSessionDead` | body 含 `12153` / `Offline user session not found` | 连续计数达到 **3 次**才禁用；成功/保活成功清计数 | 是 |
+| `ErrSessionDead` | 业务码 `12153` / 明确 `Offline user session not found` | 网关停止该请求并禁用失效会话；后台保活仍按连续 3 次判定 | 否 |
 | 11-128 审核变体 | `code="11-128"` 且 `msg` 含 `blocked by security policy` | 归为 `ErrContentBlocked`，不罚号（按上方降级规则处理） | 仅降级重试 |
 | `ErrChannelRefused` | `11-128`（非审核变体）或未带 code 的 `unapproved channel` / `illegal api invocation` | **不罚号、不冷却、不触发降级** | 是（受 `MaxRotate` 封顶） |
-| `ErrAccountFault` | `11140` + `"request illegal"`（账号限制）→ 硬禁用；`14017`（trial 未激活）→ 软冷却 | 11140 直接禁用并在 `disabled_reason` 说明；14017 软冷却 | 是 |
+| `ErrAccountFault` | `11140` 与明确账号限制文案（如 `request illegal`）同时出现 | 停用该账号、立即结束请求；单独 `11140` 或同码的普通限流不触发停用。`14017` 试用未激活仍走软冷却 | 明确限制不换号 |
 | `ErrUpstreamBusy` | HTTP 429 + `code=6021` 或 `queue.full` 文案 | 渠道容量满载：**不罚号、不喂熔断、不轮转**（同墙换号无用），末端返回 `503 upstream_busy` | 否 |
-| `ErrSoftRate` | HTTP 429（非 14018/6021）或限流文案 | 有「将在…重置」文案优先按墙钟冷却；6004 记模型级冷却（换模型豁免），其余账号级指数退避（封顶 `soft_rate_max`） | 是 |
+| `ErrSoftRate` | HTTP 429（非 14018/6021）或限流文案 | 有有效 `Retry-After` 时回传等待秒数，并禁止该账号提前兜底探测；支持秒数、HTTP 日期和原有毫秒/时间戳头（有效等待至多 2 小时）。否则按重置文案、6004 模型级冷却或账号级指数退避处理 | 有明确等待时不换号 |
 | `ErrPromptTooLong` / `ErrImageInvalid` / `ErrBadParams` | `11115` prompt 超长 / `11135` 图片无效 / `11101` 或 `Unmarshal chat params failed` | **不罚号、不冷却、不喂熔断、不轮转**——直接透传上游原文返回客户端（400） | 否 |
 | `ErrNotFound` | HTTP 404 | 固定 **60s** 短冷却（不走 600s 基数，防偶发 404 把整池冻死） | 是 |
 | `ErrServer` | HTTP ≥500 | 喂连续失败计数，达 `breaker_threshold` 熔断（基础 30m 指数退避封顶 6h） | 是 |
@@ -583,7 +605,7 @@ DeepSeek 系上游模型原生工具调用语法是带全角竖线 `｜｜` 分�
 
 | 方法 / 路径 | 鉴权 | 说明 |
 |---|---|---|
-| `POST /v1/chat/completions` | Bearer（`api_key` 非空时） | OpenAI 兼容对话补全；支持流式与非流式、`tools` / `tool_choice`、`image_url`、`reasoning_effort`、`conversation_id` 透传/会话粘性；请求体大小不设网关上限 |
+| `POST /v1/chat/completions` | Bearer（`api_key` 非空时） | OpenAI 兼容对话补全；支持流式与非流式、`tools` / `tool_choice`、`image_url`、`reasoning_effort`、`conversation_id` 透传/会话粘性；与 Messages / Responses 共享入口保护 |
 | `GET /v1/models` | Bearer | 对话目录与可见目标的精确别名；含上下文长度、最大输出、思考档位、积分倍率等上游字段，受 `models.hidden` 与 `global.enabled` 过滤 |
 | `POST /v1/messages` | Bearer 或 `x-api-key` | Anthropic Messages 对话，支持 `system`、文本和图片块、`tool_use` / `tool_result`、思考内容、托管搜索、流式输出 |
 | `POST /v1/messages/count_tokens` | 同上 | 本地估算 `input_tokens`，返回 `X-Token-Count-Estimated: true`；不访问上游，不扣费 |
@@ -641,7 +663,7 @@ curl -s http://localhost:7863/v1/videos/TASK_ID -H 'Authorization: Bearer your-a
 ```
 
 - 图片：要求 `prompt`，目前只支持 `n=1`，输出格式为 `url`（默认）或 `b64_json`。编辑可用 JSON `image` 字符串或数组（公开网址、Base64 data URL），也可用 multipart 的 `image` / `image[]` 文件字段；支持 1–8 张 JPEG、PNG、WebP 或 GIF，每张最多 12 MiB，工具请求体及转换后的合并图片数据各限 32 MiB。暂不支持 `mask`。网关下载图片会逐次检查解析地址与重定向，拒绝本机和内网地址。
-- 视频：支持 `negative_prompt`、首尾帧 `image_url` / `last_image_url`、`aspect_ratio`、`resolution`、`enable_audio` 和参考素材 URL 数组 `reference_images` / `reference_videos` / `reference_audios`，具体组合以模型为准。`wait_seconds` 取 0–120 秒；超时返回最近状态，用原 ID 继续查。`queued` / `in_progress` 状态按需回查原账号，`completed` / `failed` 从 SQLite 返回，不重复扣账。任务 ID 未知返回 404，原账号不再可用时返回 409。签名下载链接有上游有效期。
+- 视频：支持 `negative_prompt`、首尾帧 `image_url` / `last_image_url`、`aspect_ratio`、`resolution`、`enable_audio` 和参考素材 URL 数组 `reference_images` / `reference_videos` / `reference_audios`，具体组合以模型为准。`wait_seconds` 取 0–120 秒；超时返回最近状态，用原 ID 继续查。`queued` / `in_progress` 及需重新取得临时下载地址的 `completed` 由原账号只读回查，终态不重复扣账。任务 ID 未知返回 404，原账号不再可用时返回 409。
 - MCP 客户端选择 Streamable HTTP，地址 `http://localhost:7863/mcp`，提供与网关相同的密钥。每个 POST 一条 JSON-RPC 请求，通知返回 HTTP 202，无需 GET 长连接。工具：`web_search`、`web_fetch`、`list_generation_models`、`generate_image`、`edit_image`、`generate_video`、`get_video_task`。调用示例：
 
 ```json
@@ -686,6 +708,8 @@ curl -s http://localhost:7863/v1/videos/TASK_ID -H 'Authorization: Bearer your-a
 | 添加账号 | `POST /panel/api/login/start` · `GET /panel/api/login/poll` · `GET /panel/api/login/regions` · `POST /panel/api/import/cockpit` | 发起 OAuth 设备授权、轮询登录结果（成功后热加载进池）、支持地区、导入 cockpit 导出 JSON |
 | 配置与提示词 | `GET /panel/api/config` · `POST /panel/api/config` · **`GET /panel/api/prompt`** | 读取配置 · 保存并热应用（返回 `restart_required` 数组）· **查询当前实际生效的系统提示词**（`mode` / `text` / `source`（`inline`/`file`/`builtin`）/ `injected` 当前是否注入） |
 | **SQLite 状态** | **`GET /panel/api/storage`** | 返回 `storage` 概况（路径、库大小字节数、`request_logs` 行数、`task_runs` 行数、池状态是否已入库）与最近 50 条 `task_runs` 任务执行记录（可用 `task_type`、`uid` 过滤，`task_runs_limit=0` 只看概况） |
+| 任务历史 | `GET /panel/api/task_runs` | `from`、`to`（按开始时间）、`account`（昵称或 UID 片段）、`uid`（精确）、`task_type`、`status`（`success` / `skipped` / `failed`）、`limit`（默认 200，最大 1000） |
+| 脱敏导出 | `GET /panel/api/history/export?kind=requests` 或 `kind=tasks` | 复用对应列表的时间与筛选条件，忽略预览条数，返回 NDJSON；超过 10000 条返回 413，请缩小时间范围。请求归档关闭时仅能导出任务历史 |
 
 ## 🖥️ Web 管理面板
 
@@ -710,7 +734,7 @@ curl -s http://localhost:7863/v1/videos/TASK_ID -H 'Authorization: Bearer your-a
 | **积分构成** | 积分到期分布图、按来源归并的面额与构成对比、逐包到期明细（按 `package_detail_limit` 折叠） |
 | **模型与档位** | 对话、图片与视频目录；点击复制模型 ID。对话目录含实时积分倍率、思考档、上下文与最大输出、实测钳制标注，支持组合筛选与排序 |
 | **任务中心** | 全账号待办扫描、按账号串行队列执行与并发控制、实时进度与券码查询 |
-| **运行日志** | SQLite 持久化的请求记录表（含来源 IP、耗时、Token、积分、缓存命中率与请求 ID 详情），按 IP·UA·模型·账号与结果筛选 + 时间范围；系统运行日志三频道实时流；积分变动历史表 |
+| **运行日志** | 请求记录（含失败类别和简短原因）/ 任务历史切换，按时间及筛选结果导出脱敏记录；系统运行日志三频道实时流；积分变动历史表 |
 | **系统配置** | 分组表单在线编辑 `config.json`，清晰标注「需重启」徽标（仅真正装配期字段）；提示词模式选择 + **多行提示词正文编辑** + 「载入当前生效提示词」按钮；保存后自动展示「已立即生效」或差分出的需重启项 |
 
 首页余额读取本地快照，包含暂停和禁用账号最后一次查询到的余额，不把企业不限量账号的调度占位值计入总数。临期是余额的一部分，窗口跟随 `pool.expiring_soon`，未设置或关闭路由窗口时按 7 天展示。展开后灰色表示已用额度。点击「刷新余额」会主动查询上游；切换下方统计时间范围只影响用量和扣除记录。只有积分、没有 Token 的按次消费计入总扣费，不参与每百万 Token 单价折算。
@@ -721,6 +745,18 @@ curl -s http://localhost:7863/v1/videos/TASK_ID -H 'Authorization: Bearer your-a
 
 - **移动端适配**：窄屏下左侧导航收起为顶栏菜单抽屉（Base UI Sheet），选中导航项自动关闭；表格单元格自带 `data-label`，配合全局样式在移动端按字段标签展示；弹层、下拉选择、表单控件均按响应式断点适配。所有样式与交互都在前端 React/Tailwind 工程内，不再有独立的 `mobile.js` / `mobile.css` 脚本。
 - **时间范围**：「用量」与「请求记录」共用预设区间（今天 / 近 24h / 近 3d / 近 7d / 近 30d / 全部 / 自定义分钟级起止）。「今天」和自定义由浏览器按本地时区计算时间戳发给后端，避免容器 UTC 时区把日期切错；请求记录的时间过滤直接下推到 SQLite `WHERE time_ms BETWEEN ...` 完成。
+
+### 查询失败与导出
+
+在「运行日志」选择请求记录或任务历史，可选今天、滚动时间段、全部历史或自定义起止时间。先筛选再按时间倒序取最近记录。请求搜索 `q` 可用空格组合账号、模型、路径、请求 ID、IP、UA 和失败类别/说明，如 `glm upstream_auth`。HTTP 200 的 SSE 错误帧和 MCP 工具错误也按失败记录；最终成功的内部重试不残留失败原因。
+
+接口要求面板鉴权。`from` / `to` 为闭区间，支持 Unix 秒、毫秒及 RFC3339；无效或反向范围返回 400。导出文件每行一个 JSON 对象，账号用代号，省略 UID、来源 IP、UA；任务说明只显示可识别的固定文案，历史自由文本不直接展示或导出。导出不包含运行日志原文、提示词、回复、账号凭证或媒体回执。示例：
+
+```bash
+curl -fsS -H "Authorization: Bearer $WB2A_API_KEY" \
+  'http://localhost:7863/panel/api/history/export?kind=tasks&task_type=keepalive&status=failed&from=2026-12-01T00:00:00Z&to=2026-12-31T23:59:59Z' \
+  -o tasks.ndjson
+```
 
 ### 调用来源（IP / User-Agent）
 
@@ -775,7 +811,7 @@ python3 scripts/probe_max_tokens.py --base http://127.0.0.1:7863/v1 --key your-a
 ### 凭据与数据库保护
 
 - **凭证明文存储**：`auths/workbuddy-<uid>.json` 内存放明文 `accessToken` / `refreshToken`。程序刷新 token 时通过 `SaveAtomic` 以 `0600` 权限原子写回（先写 `.tmp` 再 rename）；初次手工放置或 `login.sh` 写入的文件建议确认权限为 `chmod 600 auths/*.json`。
-- **SQLite 文件权限**：SQLite 主库 `workbuddy.db` 包含账号运行态、积分、用量、请求元数据和视频任务回执（可能含临时签名下载 URL）。建议数据目录 `data/` 保持 `0700` 或限制属主访问。
+- **SQLite 文件权限**：SQLite 主库 `workbuddy.db` 包含账号运行态、积分、用量、请求元数据和视频任务回执。增量升级保留旧回执及旧任务行，建议数据目录 `data/` 保持 `0700` 或限制属主访问。
 - **git 隔离**：`.gitignore` 已排除 `auths/`、`data/`、`backups/`、`config.json`、`*.key`、`*.pem`、`*.env`、`docs/` 以及除 `README.md` 外的所有 `*.md` 文件。**切勿**强制 `git add -f` 提交凭证或数据库文件。
 - **日志脱敏**：stdout 表格日志和 SQLite `request_logs` 表**绝不记录** `Authorization` 头、提示词正文、模型回复正文或 token 明文；日志中账号标签只显示昵称与 UID 前 8 位。
 
@@ -799,15 +835,16 @@ python3 scripts/probe_max_tokens.py --base http://127.0.0.1:7863/v1 --key your-a
 
 `6004` 是某个具体模型的使用量超限（msg 常带「将在 YYYY-MM-DD HH:MM:SS UTC+8 重置」），不是整个账号被封：
 
-- 若 msg 带明确的重置时间，网关把冷却 `until` 对齐到该墙钟（并受 `soft_rate_max` 封顶），同时记入**该模型独立冷却表 `modelCooldowns`**；
+- 上游发出有效 `Retry-After` 时，按明确的等待窗口冷却该账号，暂停兜底探测。没有该头时，若 msg 带明确的重置时间，网关把冷却 `until` 对齐到该墙钟（并受 `soft_rate_max` 封顶），同时记入**该模型独立冷却表 `modelCooldowns`**；
 - **切其他模型立即可用**：只要请求换一个模型名，该账号在其他模型上仍视为健康（会话粘性同样按当前模型判活，该模型被限不会卡住切换）；
 - 没有重置时间文案或普通非 6004 的 429，仍走账号级软冷却 `soft_rate` 指数退避。
 
 ### 2. 多图或长上下文请求报 `read body: i/o timeout` 或 413 怎么办？
 
-网关**本身不设请求体字节上限**（不会主动返回网关侧的 413）。如果大 body 报错：
+先区分网关字节上限、上传超时和模型上下文长度：
 
-- `400 invalid_request: read body: i/o timeout`：说明 body 上传时间超过了 `server.read_timeout`（默认 300s），可调大该值（需重启），或检查客户端与网关之间的反代（Nginx `proxy_read_timeout` / `client_max_body_size`）；
+- `413 request_too_large`：检查含 Base64 的完整 JSON 大小，按需调大 `server.max_payload_bytes`（默认 64 MiB，支持热改），并检查反代的 `client_max_body_size`；
+- `400 invalid_request_error: cannot read request body`：检查上传中断、`server.read_timeout`（默认 300s，修改需重启）及反代超时；
 - `400 prompt_too_long`（业务码 `11115`）：上游明确返回上下文超出模型窗口，网关不罚号直接透传原文。换模型或减少历史消息；
 - 客户端在 body 还没发完就主动断开，网关读取阶段返回 400，不会把半截残缺 JSON 转发给上游误伤账号。
 
@@ -879,7 +916,7 @@ user: "0:0"
 ├── internal/
 │   ├── auth/                  # 凭证解析、Realm()/企业版判定、refresh 并发锁与 SaveAtomic 落盘（auths/*.json）
 │   ├── pool/                  # 账号池：选号策略（加权/轮询/顺序耗尽）、冷却熔断、积分快照、StateBackend 持久化接口
-│   ├── server/                # HTTP 网关核心：chatCompletions 主循环、错误策略、按 system 指纹分桶降级 degrade.go、
+│   ├── server/                # HTTP 网关核心：chatIngress 入口、executeChat 主循环、账号处置、按 system 指纹分桶降级 degrade.go、
 │   │                          #   三协议适配 compat_*.go、托管工具 hosted.go、媒体 media*.go、联网搜索与 MCP
 │   ├── upstream/              # 上游协议客户端：SSE 处理(sse.go)、负载改写(payload.go/thinking.go)、DSML 还原(dsml.go)、
 │   │                          #   错误分类(client.go Classify)、头族(headers.go)、签到/旅行/成长任务 RPC

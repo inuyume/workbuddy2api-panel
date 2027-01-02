@@ -3,6 +3,7 @@
 package upstream
 
 import (
+	"bufio"
 	"bytes"
 	"context"
 	"encoding/json"
@@ -38,7 +39,7 @@ const (
 	ErrServer                        // 5xx 上游故障
 	ErrContentBlocked                // 内容策略拦截（400 + 审核文案）→ 不罚账号，走降级重试
 	ErrBadParams                     // 请求体解析失败（400 + Unmarshal chat params failed / 11101）→ 请求级错误：不罚号、不轮转，末端 400 透传原文
-	ErrAccountFault                  // 账号级授权/配额故障（11140 request illegal / 14017 trial not activated）→ 冷却轮换，不无限重试
+	ErrAccountFault                  // 账号限制（11140）立即止损；未激活（14017）允许冷却轮换
 	ErrChannelRefused                // 通道/形态校验失败（11-128 request illegal、conversation id missing、unapproved channel 等）→ 不罚号、不触发提示词降级
 	ErrModelBlocked                  // 11102「该后端无此模型」→ (账号,模型) 负缓存避让，切模型/切账号
 	ErrWafBlock                      // 403 + 非业务信封体（APISIX WAF 拦截页/空体）→ 账号软冷却 + 抖动退避
@@ -46,6 +47,7 @@ const (
 	ErrImageInvalid                  // 图片请求格式/数据无效 → 请求级错误：不罚号、不轮转，末端透传原文
 	ErrUpstreamBusy                  // 6021「queue.full.title」渠道级容量满载（非账号问题）→ 不罚号、不轮转，末端 503 + upstream_busy
 	ErrClient                        // 其他 4xx / 业务错误
+	ErrAccessExpired                 // 明确拒绝已过期的访问凭证，不含普通 401
 )
 
 func (k ErrKind) String() string {
@@ -58,6 +60,8 @@ func (k ErrKind) String() string {
 		return "session_dead"
 	case ErrSessionRevoked:
 		return "session_revoked"
+	case ErrAccessExpired:
+		return "access_expired"
 	case ErrNotFound:
 		return "not_found"
 	case ErrServer:
@@ -89,9 +93,10 @@ func (k ErrKind) String() string {
 
 // Error 带分类的上游错误。
 type Error struct {
-	Kind   ErrKind
-	Status int
-	Msg    string
+	Restricted bool // 从完整信封判定，不依赖截断后的 Msg
+	Kind       ErrKind
+	Status     int
+	Msg        string
 	// RetryAfter 上游明示的等待时长（Retry-After 秒 / retry-after-ms /
 	// x-ratelimit-reset 头解析，见 ParseRetryAfter）。零值 = 上游未明示，
 	// 冷却时长回落调用方计算值。挂载点选在 Error 信封：Kind 决定「罚不罚」，
@@ -130,8 +135,6 @@ var softRateMarkers = []string{
 	"请求过于频繁", "限流",
 }
 
-var sessionDeadMarkers = []string{"Offline user session not found", "12153"}
-
 // isQueueFullBody 判定渠道级容量满载文案（6021 queue.full.title 家族）。
 // 该形态表明上游推理集群排队队列打满，与具体账号无关；换号在任何时刻都会撞
 // 同一堵墙，正确处置是不罚号不轮转（见 Classify 的 6021 分支）。子串口径但
@@ -160,18 +163,25 @@ var accountFaultMarkers = []string{
 	"trial version is not yet activated",
 }
 
-// accountRestrictedMsg 是 WorkBuddy 11140 账号限制的正文关键词。
-const accountRestrictedMsg = "request illegal"
-
 // IsAccountRestricted 报告上游 body 是否为 WorkBuddy 的账号级限制（11140
 // "request illegal"）。必须 code + 文案双条件：
 //   - 只看文案："request illegal" 也出现在 11128 通道校验失败里（健康账号）；
 //   - 只看 code：11140 也承载模型级限流文案（应归 ErrSoftRate）。
 func IsAccountRestricted(body string) bool {
-	if !strings.Contains(strings.ToLower(body), accountRestrictedMsg) {
+	if !strings.Contains(body, "11140") {
 		return false
 	}
-	return hasBusinessCode(body, "11140")
+	return errorFields(body, func(code, msg string) bool {
+		if code != "11140" {
+			return false
+		}
+		for _, marker := range []string{"request illegal", "account has been restricted", "account is restricted", "account restricted", "账号已被限制", "账号受限"} {
+			if strings.HasPrefix(msg, marker) {
+				return true
+			}
+		}
+		return false
+	})
 }
 
 // isChannelRefused 报告上游 body 是否为 WorkBuddy 的通道校验失败（11128
@@ -465,9 +475,8 @@ var retryAfterHeaderCandidates = []string{"Retry-After", "Retry-After-Ms", "X-Ra
 const retryAfterSanity = 2 * time.Hour
 
 // ParseRetryAfter 从限流/拦截响应头解析上游明示的等待时长：
-// 依次尝试 Retry-After（整数秒）→ retry-after-ms（整数毫秒）→
-// x-ratelimit-reset（纯数字按 epoch 秒/毫秒推断；HTTP-Date 形态不支持——
-// 上游族实践发的是数字）。任一头缺失/非法/非正/超上限则尝试下一头；
+// 依次尝试 Retry-After（整数秒或 HTTP-Date）→ retry-after-ms（整数毫秒）→
+// x-ratelimit-reset（epoch 秒/毫秒）。任一头缺失/非法/非正/超上限则尝试下一头；
 // 全部不可用返回 false（调用方回落既有计算值，绝不臆造等待时长）。
 func ParseRetryAfter(h http.Header) (time.Duration, bool) {
 	for _, name := range retryAfterHeaderCandidates {
@@ -476,7 +485,14 @@ func ParseRetryAfter(h http.Header) (time.Duration, bool) {
 			continue
 		}
 		if !isAllDigits(v) {
-			continue // 非纯数字（如 HTTP-Date）不解析，宁缺毋滥
+			if name == "Retry-After" {
+				if at, err := http.ParseTime(v); err == nil {
+					if d := time.Until(at); d > 0 && d <= retryAfterSanity {
+						return d, true
+					}
+				}
+			}
+			continue
 		}
 		n, ok := parseRetryNumber(v, name)
 		if !ok {
@@ -572,7 +588,7 @@ func ParseRateReset(body string) (time.Time, bool) {
 //  0. 11102（IsModelBlocked）——「该后端无此模型」确定性答复，语义最具体，最先判
 //     （只认 400/404，429+11102 属限流语义走第 4 层）。
 //  1. 402 —— 真正的计费余额耗尽状态码，最严、最不可自愈，最先判。
-//  2. sessionDeadMarkers —— 需要人工重登的终态。若 401 body 同时含 "12153" 与
+//  2. 明确会话失效 —— 需要人工重登的终态。若 401 body 同时含业务码 "12153" 与
 //     "rate limit"（如网关错误页混排），归 session_dead：短冷却救不活失效 session，
 //     误判为限流会让该死号留在池中反复被选中；且此层 marker 是精确词（12153 等），
 //     比限流层的大范围子串更具体，具体优先于宽泛。
@@ -606,8 +622,11 @@ func ParseRateReset(body string) (time.Time, bool) {
 //     连环 403。带业务信封的 403 已被上方各层捕获，走不到本层。
 //  12. 内容策略/参数错误/其他 4xx —— 通用兜底。
 func Classify(status int, body string) ErrKind {
-	if status == http.StatusUnauthorized && isRevocation(body) {
+	if (status == 400 || status == 401 || status == 403) && revokedBody(body) {
 		return ErrSessionRevoked
+	}
+	if IsAccountRestricted(body) {
+		return ErrAccountFault
 	}
 	// 11102「该后端无此模型」须最先判：它是「模型在后端不存在」的确定性答复，语义比
 	// 计费/限流都更具体——若不先判，msg 里的 "service info not found" 会被更宽的
@@ -624,10 +643,14 @@ func Classify(status int, body string) ErrKind {
 	// sessionDead / accountFault 先于 status==429：账号级终态等不来自愈，限流状态码
 	// 不得掩盖它们（429+14017 必须 accountFault，401+12153 混排 "rate limit" 必须
 	// sessionDead——此层 marker 是精确词，比限流层的大范围子串更具体，具体优先于宽泛）。
-	for _, m := range sessionDeadMarkers {
-		if strings.Contains(body, m) {
-			return ErrSessionDead
+	if deadSessionBody(body, lower) {
+		return ErrSessionDead
+	}
+	if status == http.StatusUnauthorized {
+		if expiredBody(body) {
+			return ErrAccessExpired
 		}
+		return ErrClient
 	}
 	// WorkBuddy 11128 / 11140 的 msg 同为 "request illegal"，必须按业务码分流：
 	//   - 11128 = 通道校验失败（displayTips: 可能不是官方客户端发送）→ 账号健康，
@@ -640,9 +663,6 @@ func Classify(status int, body string) ErrKind {
 	}
 	if isChannelRefused(body) {
 		return ErrChannelRefused
-	}
-	if IsAccountRestricted(body) {
-		return ErrAccountFault
 	}
 	for _, m := range accountFaultMarkers {
 		if strings.Contains(lower, strings.ToLower(m)) || strings.Contains(body, m) {
@@ -1039,14 +1059,24 @@ func (c *Client) webBase(a *auth.Auth) string {
 
 func isRevocation(msg string) bool {
 	s := strings.ToLower(msg)
-	return strings.Contains(s, "session has been revoked") || strings.Contains(s, "session_revoked") || strings.Contains(s, "session was revoked") || strings.Contains(s, "session revoked") || strings.Contains(s, "refresh token has been revoked")
+	for _, m := range []string{"session has been revoked", "session_revoked", "session was revoked", "session revoked", "token has been revoked", "token_revoked", "authorization revoked", "authorization has been revoked", "授权已撤销"} {
+		if strings.Contains(s, m) {
+			return true
+		}
+	}
+	return false
 }
 
 func classifyResponse(resp *http.Response, raw []byte) ErrKind {
-	if resp.StatusCode == http.StatusUnauthorized && isRevocation(resp.Header.Get("WWW-Authenticate")) {
+	challenge := resp.Header.Get("WWW-Authenticate")
+	if (resp.StatusCode == 400 || resp.StatusCode == 401 || resp.StatusCode == 403) && isRevocation(challenge) {
 		return ErrSessionRevoked
 	}
-	return Classify(resp.StatusCode, string(raw))
+	kind := Classify(resp.StatusCode, string(raw))
+	if resp.StatusCode == 401 && kind == ErrClient && expiredChallenge(challenge) {
+		return ErrAccessExpired
+	}
+	return kind
 }
 
 func Revoked(err error) bool {
@@ -1061,7 +1091,7 @@ func retiredError() *Error {
 // Catalog and auxiliary APIs have different success envelopes. Check the
 // authorization signal before falling back to their endpoint-specific errors.
 func (c *Client) sessionRejected(a *auth.Auth, resp *http.Response, raw []byte) bool {
-	if resp.StatusCode != http.StatusUnauthorized || classifyResponse(resp, raw) != ErrSessionRevoked {
+	if (resp.StatusCode != 400 && resp.StatusCode != 401 && resp.StatusCode != 403) || classifyResponse(resp, raw) != ErrSessionRevoked {
 		return false
 	}
 	if c.OnSessionRevoked != nil {
@@ -1097,19 +1127,20 @@ func (c *Client) doJSON(req *http.Request) (json.RawMessage, error) {
 		return nil, fmt.Errorf("read body: %w", err)
 	}
 	if resp.StatusCode >= 400 {
-		kind := classifyResponse(resp, raw)
-		return nil, &Error{Kind: kind, Status: resp.StatusCode, Msg: truncate(string(raw), 200)}
+		return nil, responseError(resp, raw)
 	}
 	var env apiEnvelope
 	if err := json.Unmarshal(raw, &env); err != nil {
-		return nil, fmt.Errorf("parse failed: %w (body: %s)", err, truncate(string(raw), 120))
+		if IsAccountRestricted(string(raw)) || revokedBody(string(raw)) {
+			return nil, responseError(resp, raw)
+		}
+		return nil, fmt.Errorf("parse failed: %w", err)
 	}
 	if env.Code != 0 {
-		kind := Classify(resp.StatusCode, env.Msg)
-		if kind == ErrNone {
-			kind = ErrClient
-		}
-		return nil, &Error{Kind: kind, Status: resp.StatusCode, Msg: fmt.Sprintf("code=%d msg=%s", env.Code, truncate(env.Msg, 160))}
+		e := responseError(resp, raw)
+		e.Status = resp.StatusCode // 保留业务错误的实际状态，避免触发仅 HTTP 400 的备用调用。
+		e.Msg = fmt.Sprintf("code=%d msg=%s", env.Code, truncate(env.Msg, 160))
+		return nil, e
 	}
 	return env.Data, nil
 }
@@ -1136,6 +1167,15 @@ const refreshTokenExpiresInMax = 10 * 365 * 24 * time.Hour
 //   - 12153 兜底：若磁盘 auth 文件已被其他进程（server + signin 双进程部署）刷新
 //     过，则采纳磁盘 token 重试一次——进程内单飞挡不住跨进程竞态。
 func (c *Client) RefreshToken(a *auth.Auth) error {
+	return c.refresh(a, nil)
+}
+
+// A late 401 must not rotate an already refreshed credential a second time.
+func (c *Client) RefreshIfCurrent(a *auth.Auth, rejected string) error {
+	return c.refresh(a, &rejected)
+}
+
+func (c *Client) refresh(a *auth.Auth, rejected *string) error {
 	key := a.UID
 	if key == "" {
 		// 无 UID 的临时 auth：退化为按对象指针去重，仍保证同一对象串行。
@@ -1152,6 +1192,12 @@ func (c *Client) RefreshToken(a *auth.Auth) error {
 			return errors.New("refresh: credential replaced; retry with current account")
 		}
 		return f.err
+	}
+	// Check inside the single-flight lock, but before publishing a flight:
+	// an old rejection is a no-op, not a refresh other callers can join.
+	if rejected != nil && a.AccessTokenValue() != *rejected {
+		c.refreshMu.Unlock()
+		return nil
 	}
 	f := &refreshFlight{done: make(chan struct{}), owner: a}
 	c.refreshInFlight[key] = f
@@ -1336,46 +1382,71 @@ func (c *Client) ChatStreamContext(ctx context.Context, a *auth.Auth, body []byt
 		resp, err := c.chatHTTP().Do(req)
 		if err != nil {
 			cancel()
-			log.Printf("ERR: [upstream] chat_stream acct=%s: transport error: %v", logfmt.Label(a.UID, a.Nickname), err)
+			log.Printf("ERR: [upstream] chat_stream acct=%s: transport error: %T", logfmt.Label(a.UID, a.NicknameValue()), err)
 			// 传输层失败 → 清空共享连接池的空闲连接（连接层加固）：失败连接可能仍
 			// 留在空闲池里，下一个请求会继续捡到它——仅靠 IdleConnTimeout 等过期
 			// 不够，主动清池才断根。
 			roundTripCloseIdle(c.chatHTTP().Transport)
 			return nil, 0, nil, err
 		}
-		if resp.StatusCode >= 400 {
-			raw, rerr := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
-			resp.Body.Close()
-			cancel()
-			// body 读失败（掐流/截断）→ 传输层错误：半截 raw 不交回调用方进 Classify，
-			// 否则 handler 侧 applyErrorPolicy 会按误判分类罚号。
+		var stream io.ReadCloser
+		if c.IdleTimeout > 0 {
+			stream = monitorBody(resp.Body, c.IdleTimeout, cancel)
+		} else {
+			stream = &cancelBody{ReadCloser: resp.Body, cancel: cancel}
+		}
+		// Some gateways return a 200 JSON business error with no MIME type.
+		// Peek only on non-SSE responses, keeping mislabeled SSE streaming.
+		if resp.StatusCode < 400 {
+			if strings.HasPrefix(resp.Header.Get("Content-Type"), "text/event-stream") {
+				return stream, resp.StatusCode, nil, nil
+			}
+			br := bufio.NewReader(stream)
+			stream = struct {
+				io.Reader
+				io.Closer
+			}{br, stream}
+			for {
+				first, _ := br.Peek(1)
+				if len(first) == 0 {
+					return stream, resp.StatusCode, nil, nil
+				}
+				if first[0] == '{' {
+					break
+				}
+				if !bytes.ContainsAny(first, " \t\r\n") {
+					return stream, resp.StatusCode, nil, nil
+				}
+				_, _ = br.Discard(1)
+			}
+		}
+		raw, rerr := io.ReadAll(io.LimitReader(stream, (1<<20)+1))
+		stream.Close()
+		if rerr != nil || len(raw) > 1<<20 {
+			// A truncated error cannot establish expiry. Never rotate a known 401.
+			if resp.StatusCode == 401 {
+				return nil, 401, nil, &Error{Status: 401, Kind: ErrClient}
+			}
 			if rerr != nil {
-				log.Printf("ERR: [upstream] chat_stream acct=%s: read body: %v", logfmt.Label(a.UID, a.Nickname), rerr)
 				return nil, 0, nil, fmt.Errorf("read body: %w", rerr)
 			}
-			kind := classifyResponse(resp, raw)
-			if kind == ErrSessionRevoked && c.OnSessionRevoked != nil {
-				c.OnSessionRevoked(a)
-			}
-			log.Printf("WARN: [upstream] chat_stream acct=%s: upstream %d %s body=%s",
-				logfmt.Label(a.UID, a.Nickname), resp.StatusCode, kind, truncate(string(raw), 200))
-			// ≥400 直接返回（#119 后 global 单路径 /v2，chat 层无 fallback 链）。
-			// 分类一次、随 Kind 信封返回（含 Retry-After 头解析）：
-			// ErrNone 是防御分支（≥400 不应产生 None），返回原文让 handler 兜底。
-			if kind == ErrNone {
-				return nil, resp.StatusCode, raw, nil
-			}
-			ue := &Error{Kind: kind, Status: resp.StatusCode, Msg: truncate(string(raw), 200)}
-			if d, ok := ParseRetryAfter(resp.Header); ok {
-				ue.RetryAfter = d
-			}
-			return nil, resp.StatusCode, raw, ue
+			return nil, 502, nil, &Error{Status: 502, Kind: ErrServer, Msg: "oversized upstream error"}
 		}
-		// 成功分支的 cancel 所有权移交响应体，禁用空闲检查时也在 Close 释放。
-		if c.IdleTimeout <= 0 {
-			return &cancelBody{ReadCloser: resp.Body, cancel: cancel}, resp.StatusCode, nil, nil
+		if resp.StatusCode < 400 {
+			var env struct {
+				Code  any `json:"code"`
+				Error any `json:"error"`
+			}
+			if json.Unmarshal(raw, &env) != nil || env.Error == nil && (env.Code == nil || fmt.Sprint(env.Code) == "0") {
+				return io.NopCloser(bytes.NewReader(raw)), resp.StatusCode, nil, nil
+			}
 		}
-		return monitorBody(resp.Body, c.IdleTimeout, cancel), resp.StatusCode, nil, nil
+		ue := responseError(resp, raw)
+		if ue.Kind == ErrSessionRevoked && c.OnSessionRevoked != nil {
+			c.OnSessionRevoked(a)
+		}
+		log.Printf("WARN: [upstream] chat_stream acct=%s: upstream %d %s", logfmt.Label(a.UID, a.NicknameValue()), resp.StatusCode, ue.Kind)
+		return nil, ue.Status, raw, ue
 	}
 	panic("unreachable: chatPaths is never empty") // for range 空集时编译器仍要求兜底 return；chatPaths 恒非空（构造保证），永不触达
 }
@@ -2001,6 +2072,9 @@ func (c *Client) fetchCatalog(ctx context.Context, a *auth.Auth, ua string, gene
 		if c.sessionRejected(a, resp, raw) {
 			return nil, retiredError()
 		}
+		if generationOnly {
+			return nil, responseError(resp, raw)
+		}
 		return nil, fmt.Errorf("v3/config status %d: %s", resp.StatusCode, truncate(string(raw), 120))
 	}
 	var env struct {
@@ -2025,6 +2099,9 @@ func (c *Client) fetchCatalog(ctx context.Context, a *auth.Auth, ua string, gene
 		return nil, fmt.Errorf("v3/config parse: %w", err)
 	}
 	if env.Code != 0 {
+		if generationOnly {
+			return nil, responseError(resp, raw)
+		}
 		return nil, fmt.Errorf("v3/config code=%d", env.Code)
 	}
 	out := make(map[string]ModelInfo, len(env.Data.Models))

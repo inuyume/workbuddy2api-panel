@@ -16,6 +16,7 @@ import (
 // Text goes straight to the client; only Responses needs completed text again
 // in its final event. Function arguments may be interleaved by the upstream.
 type protocolReply struct {
+	trace                                  *requestTrace
 	w                                      http.ResponseWriter
 	anthropic, stream, started, failed     bool
 	id, model                              string
@@ -129,6 +130,9 @@ func (p *protocolReply) fail(status int, code, msg string) {
 		return
 	}
 	p.failed = true
+	if p.trace != nil && p.trace.failure == "" {
+		p.trace.failure = code
+	}
 	if !p.started || !p.stream {
 		if p.anthropic {
 			kind := "api_error"
@@ -139,6 +143,8 @@ func (p *protocolReply) fail(status int, code, msg string) {
 				kind = "authentication_error"
 			case 403:
 				kind = "permission_error"
+			case 413:
+				kind = "request_too_large"
 			case 429:
 				kind = "rate_limit_error"
 			case 503:
@@ -515,13 +521,14 @@ func (p *protocolReply) finish(hasTools bool) {
 	}
 }
 
-func (h *Handler) compatChat(w http.ResponseWriter, r *http.Request) {
+func (h *Handler) compatChat(w http.ResponseWriter, r *http.Request, raw []byte) {
 	anthropic := r.URL.Path == "/v1/messages"
 	p := &protocolReply{w: w, anthropic: anthropic, created: time.Now().Unix(), id: "resp_" + randomHex(12), output: []object{}}
 	if anthropic {
 		p.id = "msg_" + randomHex(12)
 	}
 	if tr := requestTraceFrom(r); tr != nil {
+		p.trace = tr
 		defer func() {
 			if tr.stat == nil {
 				return
@@ -536,9 +543,9 @@ func (h *Handler) compatChat(w http.ResponseWriter, r *http.Request) {
 			}
 		}()
 	}
-	in, err := readObject(r.Body)
-	if err != nil {
-		p.fail(400, "invalid_request_error", err.Error())
+	var in object
+	if json.Unmarshal(raw, &in) != nil || in == nil {
+		p.fail(400, "invalid_request_error", "expected a single JSON object")
 		return
 	}
 	chat, err := convertChat(in, anthropic)

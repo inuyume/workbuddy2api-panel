@@ -35,7 +35,7 @@ import (
 )
 
 // appVersion 网关版本（fork 版：面板 + 任务体系），透出到 /panel/api/overview。
-const appVersion = "1.15.0-panel"
+const appVersion = "1.15.1-panel"
 
 // stateSibling 返回与 state 文件同目录的指定文件名路径（相对路径场景回落当前目录）。
 // SQLite 主库 workbuddy.db 与保留的 model.json / output_probes.json 均由此推导位置，
@@ -283,6 +283,8 @@ func main() {
 	// live 承载可热改字段（api_key/soft_rate/脱敏开关），面板保存配置时在线替换。
 	globalEnabledInit := cfg.Global.Enabled
 	live := livecfg.New(livecfg.Snapshot{
+		InboundChatLimit:     cfg.InboundChatLimit,
+		MaxPayloadBytes:      cfg.Server.MaxPayloadBytes,
 		APIKey:               cfg.APIKey,
 		SoftCooldown:         cfg.SoftRateDur,
 		SanitizeFingerprints: cfg.Features.SanitizeBlacklistFingerprints,
@@ -630,6 +632,8 @@ func saveConfig(raw []byte, path string, live *livecfg.Holder, p *pool.Pool, up 
 	// 4) 热应用：能立即生效的字段全部应用，并列出仍需重启的字段。
 	globalEnabledNow := newCfg.Global.Enabled
 	live.Store(livecfg.Snapshot{
+		InboundChatLimit:     newCfg.InboundChatLimit,
+		MaxPayloadBytes:      newCfg.Server.MaxPayloadBytes,
 		APIKey:               newCfg.APIKey,
 		SoftCooldown:         newCfg.SoftRateDur,
 		SanitizeFingerprints: newCfg.Features.SanitizeBlacklistFingerprints,

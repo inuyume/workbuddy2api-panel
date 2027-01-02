@@ -112,10 +112,8 @@ func testPoolWith(auths ...*auth.Auth) *pool.Pool {
 	return p
 }
 
-// TestChatLargeBodyNoGatewayLimit 请求体无网关侧上限（max_body_mb 已移除）：
-// 数 MB 的合法 body 完整读入并照常打上游，网关不再 413（超限类问题交由上游
-// 自然响应，对齐上游 e34cfa4 规约）。
-func TestChatLargeBodyNoGatewayLimit(t *testing.T) {
+// The default ingress budget must accommodate long conversations.
+func TestChatLargeBodyWithinDefaultLimit(t *testing.T) {
 	var calls int
 	up := newFakeUpstream(t, func(authz string) (int, string, bool) {
 		calls++

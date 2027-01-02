@@ -162,6 +162,7 @@ const ServiceName = "workbuddy2api"
 
 // Handler 主路由。
 type Handler struct {
+	inbound chatGate
 	cfg     Config
 	mux     *http.ServeMux
 	degrade degradeGate
@@ -185,10 +186,10 @@ func NewHandler(cfg Config) *Handler {
 		cfg.PromptMode = "custom" // 缺省 custom：网关自有提示词
 	}
 	h := &Handler{cfg: cfg, mux: http.NewServeMux()}
-	h.mux.HandleFunc("POST /v1/chat/completions", h.withAuth(h.chatCompletions))
-	h.mux.HandleFunc("POST /v1/messages", h.withAuth(h.compatChat))
+	h.mux.HandleFunc("POST /v1/chat/completions", h.withAuth(h.chatIngress))
+	h.mux.HandleFunc("POST /v1/messages", h.withAuth(h.chatIngress))
 	h.mux.HandleFunc("POST /v1/messages/count_tokens", h.withAuth(h.countTokens))
-	h.mux.HandleFunc("POST /v1/responses", h.withAuth(h.compatChat))
+	h.mux.HandleFunc("POST /v1/responses", h.withAuth(h.chatIngress))
 	// 保留独立的搜索 provider，和 Messages 对话路由分开。
 	h.mux.HandleFunc("POST /v1/search/messages", h.withAuth(h.messages))
 	h.mux.HandleFunc("POST /v1/search", h.withAuth(h.toolRequest))
@@ -211,8 +212,14 @@ func NewHandler(cfg Config) *Handler {
 }
 
 func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
-	if h.cfg.RequestLog != nil && h.tracedRequest(r) {
-		trace := &requestTrace{id: reqlog.NewRequestID(), start: time.Now(), path: r.URL.Path}
+	if h.tracedRequest(r) {
+		trace := &requestTrace{header: w.Header(), start: time.Now(), path: r.URL.Path}
+		r = r.WithContext(context.WithValue(r.Context(), requestTraceKey{}, trace))
+		if h.cfg.RequestLog == nil {
+			h.mux.ServeHTTP(w, r)
+			return
+		}
+		trace.id = reqlog.NewRequestID()
 		if r.Method == http.MethodGet && strings.HasPrefix(trace.path, "/v1/videos/") {
 			trace.path = "/v1/videos/{id}"
 		}
@@ -224,7 +231,6 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		if h.loadLive().RecordClientInfo {
 			trace.captureClientInfo(r)
 		}
-		r = r.WithContext(context.WithValue(r.Context(), requestTraceKey{}, trace))
 		obs := &responseObserver{ResponseWriter: w}
 		w.Header().Set("X-Request-Id", trace.id)
 		h.cfg.RequestLog.Begin()
@@ -247,7 +253,7 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 // 不记账等于在面板「请求记录」里完全看不见搜索流量（此前正是如此——只挂
 // /v1/chat/completions 一个硬编码路径）。
 func (h *Handler) tracedRequest(r *http.Request) bool {
-	if r.Method == http.MethodGet && strings.HasPrefix(r.URL.Path, "/v1/videos/") {
+	if r.Method == http.MethodGet && (strings.HasPrefix(r.URL.Path, "/v1/videos/") || r.URL.Path == "/v1/generation/models") {
 		return true
 	}
 	if r.Method != http.MethodPost {
@@ -653,24 +659,14 @@ func cachedModelsSnapshot() []upstream.ModelInfo {
 	return dynamicModelsCache.ids
 }
 
-func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
-	// 请求体无大小上限（max_body_mb 已移除，对齐上游）：完整读入，超限类问题交由
-	// 上游自然返回错误（其响应经既有错误分类链路透出，信息量更大）。#41 的截断
-	// 防御语义保留在读错误路径——移除预拦截后，截断只可能来自客户端自己断流，
-	// 读 body 出错就地 400，不把半截 JSON 喂上游 unmarshal 报 unexpected EOF 冤枉罚号。
-	body, err := io.ReadAll(r.Body)
-	if err != nil {
-		writeOpenAIError(w, http.StatusBadRequest, "invalid_request", "read body: "+err.Error())
-		return
-	}
-	h.executeChat(w, r, body, nil)
-}
-
 // executeChat is shared by Chat, Messages and Responses. The adapter only
 // consumes normalized output; selection, retries, leases and accounting stay here.
 func (h *Handler) executeChat(w http.ResponseWriter, r *http.Request, body []byte, reply *protocolReply) {
 	clientIP := upstream.ExtractClientIP(r)
 	reject := func(status int, code, msg, hint string) {
+		if tr := requestTraceFrom(r); tr != nil && (tr.failure == "" || code == "upstream_timeout") {
+			tr.failure = code
+		}
 		if reply != nil {
 			reply.fail(status, code, msg)
 		} else {
@@ -1005,36 +1001,29 @@ func (h *Handler) executeChat(w http.ResponseWriter, r *http.Request, body []byt
 		}
 		heldUID = acct.UID
 
-		// token 临近过期 → 先 refresh（失败冷却换号）
-		if acct.NeedsRefresh(h.cfg.RefreshSkew) {
-			if err := h.cfg.Upstream.RefreshToken(acct); err != nil {
-				lastErr = err
-				var ue *upstream.Error
-				if upstream.Revoked(err) {
-					h.cfg.Pool.DisableRevoked(acct)
-					fail(acct.UID)
-					reject(http.StatusServiceUnavailable, "session_revoked", "upstream session revoked; please sign in again", "")
-					st.status, st.outcome = http.StatusServiceUnavailable, reqlog.OutcomeHTTPError
-					return
-				} else if acct.Retired() {
-					fail(acct.UID)
-					break
-				} else if errors.As(err, &ue) && ue.Kind == upstream.ErrSessionDead {
-					h.cfg.Pool.Disable(acct.UID, "refresh session dead")
-				} else {
-					h.cfg.Pool.NoteError(acct.UID)
-				}
-				fail(acct.UID)
-				if !rotateBackoff(i, r.Context()) {
-					break // ctx 取消：终止轮转（refresh 失败换号退避）
-				}
-				continue
+		var rc io.ReadCloser
+		var status int
+		var respBody []byte
+		var attemptStarted time.Time
+		recordRejected := func() {
+			if !attemptStarted.IsZero() {
+				recordAttempt(acct.UID, pool.TokenUsageDelta{}, 0, false, attemptStarted, 0)
 			}
 		}
-
-		// 客户端 IP 按请求传递（PassthroughIP 开启时注入；消除共享字段竞态）。
-		attemptStarted := time.Now()
-		rc, status, respBody, terr := h.cfg.Upstream.ChatStreamContext(r.Context(), acct, body, clientIP, chatMeta)
+		terr, stop := h.callAccount(r.Context(), acct, bareModel, true, func() error {
+			recordRejected()
+			attemptStarted = time.Now()
+			var err error
+			rc, status, respBody, err = h.cfg.Upstream.ChatStreamContext(r.Context(), acct, body, clientIP, chatMeta)
+			return err
+		})
+		if stop != nil {
+			recordRejected()
+			fail(acct.UID)
+			reject(stop.status, stop.code, stop.message, "")
+			st.status, st.outcome = stop.status, reqlog.OutcomeHTTPError
+			return
+		}
 		// 分类信封一次成型：upstream 已在错误路径返回 *upstream.Error（Kind +
 		// Retry-After 头解析）。传输层错误（非 *Error）走抖动换号分支；防御分支
 		// （terr 为 nil 但 status>=400，如 ErrNone 兜底）回落本地 Classify，双保险。
@@ -1058,8 +1047,8 @@ func (h *Handler) executeChat(w http.ResponseWriter, r *http.Request, body []byt
 				recordAttempt(acct.UID, pool.TokenUsageDelta{}, 0, false, attemptStarted, 0)
 				st.status = http.StatusServiceUnavailable
 				lastErr = fmt.Errorf("%w: %v", errUpstreamTimeout, terr)
-				log.Printf("WARN: [server] upstream timeout acct=%s: %v (rotation stopped, account not penalized)",
-					logfmt.Label(acct.UID, acct.Nickname), terr)
+				log.Printf("WARN: [server] upstream timeout acct=%s: %T (rotation stopped, account not penalized)",
+					logfmt.Label(acct.UID, acct.NicknameValue()), terr)
 				break
 			}
 			// 网络层抖动：只换号，不喂熔断计数（传输层错误对连续失败连坐熔断过于严苛）。
@@ -1085,13 +1074,6 @@ func (h *Handler) executeChat(w http.ResponseWriter, r *http.Request, body []byt
 			} else {
 				kind = upstream.Classify(status, string(respBody))
 				uerr = &upstream.Error{Kind: kind, Status: status, Msg: string(respBody)}
-			}
-			if kind == upstream.ErrSessionRevoked {
-				h.cfg.Pool.DisableRevoked(acct)
-				fail(acct.UID)
-				reject(http.StatusServiceUnavailable, "session_revoked", "upstream session revoked; please sign in again", "")
-				st.status, st.outcome = http.StatusServiceUnavailable, reqlog.OutcomeHTTPError
-				return
 			}
 			// 内容拦截误报（passthrough/append 模式首遇）：判定为 system 指纹误报，
 			// 触发降级到次日 00:00 CST，换 Degraded 中性提示词同请求内重试（append
@@ -1233,12 +1215,8 @@ func (h *Handler) executeChat(w http.ResponseWriter, r *http.Request, body []byt
 			sErr := upstream.StreamHint(w, stats, upstream.FrameHintFunc(func() upstream.HintContext {
 				return h.hintContext(bareModel, reqHasImage)
 			}), opts...)
-			if reply != nil && (errFrame != "" || sErr != nil) {
-				msg := "incomplete upstream stream"
-				if errFrame != "" {
-					msg = errFrame
-				}
-				reply.fail(http.StatusBadGateway, "upstream_stream", msg)
+			if reply != nil && sErr != nil && errFrame == "" {
+				reply.fail(http.StatusBadGateway, "upstream_stream", "incomplete upstream stream")
 			}
 			switch {
 			case upstream.IsEmptyStreamError(sErr):
@@ -1250,18 +1228,29 @@ func (h *Handler) executeChat(w http.ResponseWriter, r *http.Request, body []byt
 				// 502 观测没有意义）。
 				st.status = http.StatusBadGateway
 				st.outcome = reqlog.OutcomeStreamError
-				log.Printf("WARN: [server] stream acct=%s model=%s: empty upstream stream (200+0 frames)", logfmt.Label(acct.UID, acct.Nickname), bareModel)
+				log.Printf("WARN: [server] stream acct=%s model=%s: empty upstream stream (200+0 frames)", logfmt.Label(acct.UID, acct.NicknameValue()), bareModel)
 			case errFrame != "":
 				// 上游以 error 帧报错（6004 限流 / 内容拦截 / 审核）：按帧内容分类并
 				// 处置账号——**不记成功、不清 11102 负缓存、不绑粘性**。此前这些动作
 				// 在流开始前就做了，于是一个正在限流的号被当成健康号，粘性还会把
 				// 整个会话钉在它身上，后续每轮都失败。
 				kind := upstream.FrameKind(errFrame)
-				h.applyErrorPolicy(acct.UID, kind, errFrame, bareModel, nil)
+				ue := &upstream.Error{Kind: kind, Msg: errFrame}
+				problem := h.stopFailure(r.Context(), acct, bareModel, ue)
+				if problem == nil {
+					h.applyErrorPolicy(acct.UID, kind, errFrame, bareModel, nil)
+					if tr := requestTraceFrom(r); tr != nil && kind != upstream.ErrNone {
+						tr.failure = kind.String()
+					}
+					problem = &toolError{502, "upstream_stream", "upstream stream failed"}
+				}
+				if reply != nil {
+					reply.fail(problem.status, problem.code, problem.message)
+				}
 				st.status = http.StatusServiceUnavailable
 				st.outcome = reqlog.OutcomeStreamError
-				log.Printf("WARN: [server] stream acct=%s model=%s: upstream error frame kind=%s payload=%s",
-					logfmt.Label(acct.UID, acct.Nickname), bareModel, kind, logfmt.Truncate(errFrame, 200))
+				log.Printf("WARN: [server] stream acct=%s model=%s: upstream error frame kind=%s",
+					logfmt.Label(acct.UID, acct.NicknameValue()), bareModel, kind)
 			case sErr != nil && reply != nil && reply.writeErr == nil && r.Context().Err() == nil:
 				st.status, st.outcome = http.StatusBadGateway, reqlog.OutcomeStreamError
 			case sErr != nil:
@@ -1337,8 +1326,17 @@ func (h *Handler) executeChat(w http.ResponseWriter, r *http.Request, body []byt
 		rc.Close()
 		if err != nil {
 			var ue *upstream.Error
+			if problem := h.stopFailure(r.Context(), acct, bareModel, err); problem != nil {
+				recordRejected()
+				reject(problem.status, problem.code, problem.message, "")
+				st.status, st.outcome = problem.status, reqlog.OutcomeHTTPError
+				return
+			}
 			if errors.As(err, &ue) {
 				h.applyErrorPolicy(acct.UID, ue.Kind, ue.Msg, bareModel, ue)
+				if tr := requestTraceFrom(r); tr != nil {
+					tr.failure = ue.Kind.String()
+				}
 			}
 			recordAttempt(acct.UID, pool.TokenUsageDelta{}, 0, false, attemptStarted, 0)
 			// 上游流解析失败：客户端还没看到任何输出，回 502 并告知原因。
@@ -1586,7 +1584,7 @@ func isUpstreamTimeout(err error, clientGone bool) bool {
 
 // applyErrorPolicy 按错误分类对账号施加冷却/禁用/熔断策略（最终版状态机）。
 // kind 是唯一权威分类（来自 upstream.Classify / ChatStreamContext 的 *Error 信封），
-// 此处不再按原始 status 二次判断。仅在 chatCompletions 轮转循环内调用：内容拦截
+// 此处不再按原始 status 二次判断。对话、搜索和媒体共享此策略：内容拦截
 // 会立即 400 返回，其余种类 continue 换号（continue 前由 rotateBackoff 退避）。
 //
 // 十条路径，各司其职：
@@ -1629,21 +1627,19 @@ func (h *Handler) applyErrorPolicy(uid string, kind upstream.ErrKind, body, mode
 		//   - 模型级（6004）→ CooldownSoftForModel：写 modelCooldowns[model]，切模型豁免。
 		//   - 账号级（非 6004）→ CooldownSoftRate：写账号级 until，不产生模型豁免。
 		modelRateLimited := upstream.IsModelRateLimit(body)
+		if uerr != nil && uerr.RetryAfter > 0 {
+			h.cfg.Pool.Cooldown(uid, pool.CoolRetryAfter, uerr.RetryAfter, "429 rate limit (retry-after)")
+			if modelRateLimited {
+				h.cfg.Pool.RecordModelRateLimitAudit(uid, model, "6004 model rate limit (retry-after)")
+			}
+			return
+		}
 		if resetAt, ok := upstream.ParseRateReset(body); ok {
 			if modelRateLimited {
 				h.cfg.Pool.CooldownSoftForModel(uid, h.softCooldown(), resetAt, model, "6004 model rate limit")
 				return
 			}
 			h.cfg.Pool.CooldownSoftRate(uid, h.softCooldown(), resetAt, "429 rate limit")
-			return
-		}
-		// body 无重置文案但带 Retry-After 头 → 冷却到该时刻（不做指数堆加）。
-		// 头优先于「有界退避」，但低于 body 重置文案（文案是上游更权威的口径）。
-		if uerr != nil && uerr.RetryAfter > 0 {
-			h.cfg.Pool.CooldownSoftRate(uid, h.softCooldown(), time.Now().Add(uerr.RetryAfter), "429 rate limit (retry-after)")
-			if modelRateLimited {
-				h.cfg.Pool.RecordModelRateLimitAudit(uid, model, "6004 model rate limit (reset unknown)")
-			}
 			return
 		}
 		// 无重置时间 → 账号级有界退避（soft_rate 基数起、softStreak 翻倍、封顶
@@ -1677,7 +1673,7 @@ func (h *Handler) applyErrorPolicy(uid string, kind upstream.ErrKind, body, mode
 		//     **保持软冷却**（禁用会让用户补完 register 后仍无法用）。
 		// 注意 11128 的 msg 同为 "request illegal"，但那是通道校验失败，已在
 		// Classify 分流到 ErrChannelRefused，走不到这里。
-		if upstream.IsAccountRestricted(body) {
+		if uerr != nil && uerr.Restricted || upstream.IsAccountRestricted(body) {
 			h.cfg.Pool.Disable(uid, "account restricted by upstream (11140 request illegal); appeal in WorkBuddy (submit feedback) to lift the restriction")
 			return
 		}

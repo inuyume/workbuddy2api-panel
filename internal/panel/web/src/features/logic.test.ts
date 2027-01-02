@@ -1,7 +1,7 @@
 import { describe, it, expect } from 'vitest'
 import {deadline,pending,statusOf,tokenExpiry} from '@/features/accounts/state'
 import {changes,defaults,schema} from './settings/schema'
-import {requestMatches,signed,tokenCount} from '@/features/logs/data'
+import {historyParams,requestMatches,signed,tokenCount} from '@/features/logs/data'
 import {taskStatus,autoTask,reward,queueGroups,type Queue} from '@/features/tasks/data'
 import {creditSummary} from './usage/balance'
 
@@ -83,6 +83,15 @@ describe('请求日志',()=>{
     expect(requestMatches(e,'glm 1.2','success')).toBe(true)
     expect(requestMatches(e,'glm 5','success')).toBe(false)
     expect(requestMatches(e,'','http_error')).toBe(false)
+    expect(requestMatches({...e,failure_kind:'upstream_auth',failure_reason:'上游拒绝鉴权'},'auth 鉴权')).toBe(true)
+  })
+  it('任务与请求共享时间区间，导出不受预览条数或另一页条件影响',()=>{
+    const filters={range:'custom' as const,from:'2026-12-01T00:00',to:'2026-12-02T00:00',limit:100,q:'glm 失败',outcome:'stream_error',taskAccount:'甲 & 乙',taskType:'checkin',taskStatus:'failed'}
+    const tasks=historyParams('tasks',filters)!,requests=historyParams('requests',filters)!
+    const times={from:String(Date.parse(filters.from)/1000),to:String(Date.parse(filters.to)/1000)}
+    expect(Object.fromEntries(tasks)).toEqual({...times,account:filters.taskAccount,task_type:'checkin',status:'failed'})
+    expect(Object.fromEntries(requests)).toEqual({...times,q:'glm 失败',outcome:'stream_error'})
+    expect(historyParams('tasks',{...filters,to:'2026-01-01T00:00'})).toBeNull()
   })
   it('未观测积分不伪造数值；失败不渲染 NaN',()=>{
     expect(signed(NaN)).toBe('—')

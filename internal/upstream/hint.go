@@ -54,7 +54,12 @@ func GatewayHint(kind ErrKind, msg string, ctx HintContext) string {
 	case ErrSoftRate:
 		return "rate limited by upstream; retry after reset"
 	case ErrAccountFault:
+		if IsAccountRestricted(msg) {
+			return "upstream account restricted (11140); rotation stopped"
+		}
 		return "account-level fault at upstream (auth/quota state); the gateway will rotate or disable this account"
+	case ErrSessionRevoked:
+		return "upstream session revoked; please sign in again"
 	case ErrChannelRefused:
 		// 11128 通道校验失败：账号健康，问题在请求指纹/出口通道。给可操作的排查指向。
 		return "upstream rejected the request channel (it may not look like the official client); check user-agent/headers or an intercepting proxy, then retry"
@@ -110,6 +115,15 @@ func FrameHintFunc(ctxFn func() HintContext) func(string) string {
 // （IsModelRateLimit 对帧 JSON 直接命中）优先；其余取帧内 error.message 走
 // Classify（请求级 400 口径）。判不出 → ErrNone（无 hint）。
 func FrameKind(payload string) ErrKind {
+	if IsAccountRestricted(payload) {
+		return ErrAccountFault
+	}
+	if revokedBody(payload) {
+		return ErrSessionRevoked
+	}
+	if expiredBody(payload) {
+		return ErrAccessExpired
+	}
 	if IsModelRateLimit(payload) {
 		return ErrSoftRate
 	}

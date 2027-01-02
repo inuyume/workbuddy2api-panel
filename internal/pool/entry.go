@@ -16,15 +16,16 @@ const degradeReason = "consecutive failures"
 type CoolKind int
 
 const (
-	CoolHard CoolKind = iota // 余额不足 → 冷却到次日 04:00（等签到恢复）
-	CoolSoft                 // 429 → 短冷却
+	CoolHard       CoolKind = iota // 余额不足 → 冷却到次日 04:00（等签到恢复）
+	CoolSoft                       // 429 → 短冷却
+	CoolRetryAfter                 // 明确等待窗口内禁止全池冷却兜底探测
 )
 
 func (k CoolKind) String() string {
 	switch k {
 	case CoolHard:
 		return "hard_credit"
-	case CoolSoft:
+	case CoolSoft, CoolRetryAfter:
 		return "soft_rate"
 	}
 	return "unknown"

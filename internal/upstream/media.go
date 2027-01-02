@@ -89,24 +89,16 @@ func (c *Client) Tool(ctx context.Context, a *auth.Auth, op string, args map[str
 	var result map[string]any
 	parseErr := json.Unmarshal(data, &result)
 	code, hasCode := result["code"]
-	if resp.StatusCode >= 400 || (hasCode && fmt.Sprint(code) != "0") || result["error"] != nil && result["status"] == nil {
-		status := resp.StatusCode
-		if status < 400 {
-			status = http.StatusBadRequest
-		}
-		kind := Classify(status, string(data))
-		if resp.StatusCode >= 400 {
-			kind = classifyResponse(resp, data)
-		}
+	if resp.StatusCode >= 400 || (hasCode && fmt.Sprint(code) != "0") || result["error"] != nil && (result["status"] == nil || IsAccountRestricted(string(data)) || revokedBody(string(data))) {
+		e := responseError(resp, data)
 		msg, _ := result["msg"].(string)
 		if msg == "" {
 			msg, _ = result["message"].(string)
 		}
 		if msg == "" {
-			msg = http.StatusText(status)
+			msg = http.StatusText(e.Status)
 		}
-		e := &Error{Kind: kind, Status: status, Msg: truncate(strings.TrimSpace(msg), 300)}
-		e.RetryAfter, _ = ParseRetryAfter(resp.Header)
+		e.Msg = truncate(strings.TrimSpace(msg), 300)
 		return nil, e
 	}
 	if parseErr != nil || result == nil {

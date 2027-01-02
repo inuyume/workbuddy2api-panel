@@ -165,7 +165,7 @@ func aggregate(r io.Reader, strict bool) (map[string]any, error) {
 			} else {
 				var chunk map[string]any
 				if json.Unmarshal([]byte(payload), &chunk) == nil && chunk != nil {
-					if chunk["error"] != nil {
+					if chunk["error"] != nil || chunk["code"] != nil && IsAccountRestricted(payload) {
 						return nil, &Error{Kind: FrameKind(payload), Status: http.StatusBadGateway, Msg: payload}
 					}
 					// 有效事件计数：仅 JSON 解析成功的数据帧计入（解析失败沿用静默 continue）。
@@ -731,7 +731,7 @@ func StreamHint(w http.ResponseWriter, r io.Reader, hintFn func(string) string, 
 		// normalizeFrame 白名单——白名单会剥掉 error 字段，客户端就看不到上游
 		// code/msg/requestId。error.message 即上游原文（如 6004 限流、审核拦截），
 		// 计入有效帧（避免误判空流补写 "empty upstream stream"）。
-		if obj["error"] != nil {
+		if obj["error"] != nil || obj["code"] != nil && IsAccountRestricted(payload) {
 			failed = true
 			// 旁路通知（账号处置用）：原始 payload 交给观察者，透传字节不变。
 			if o.onErrorFrame != nil {
@@ -782,6 +782,9 @@ readLoop:
 			}
 			if failed && o.onChunk != nil {
 				return nil
+			}
+			if failed {
+				break readLoop
 			}
 		case trimmed != "" && o.onChunk == nil:
 			// 注释/其他行：原样透传

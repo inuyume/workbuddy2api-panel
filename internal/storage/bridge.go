@@ -312,11 +312,7 @@ func (d *DB) importOneJSONL(path string) (int, error) {
 		if t.IsZero() {
 			continue
 		}
-		if _, err := stmt.Exec(
-			t.UnixMilli(), e.RequestID, e.Path, e.Account, e.Model, e.Status, boolToInt(e.OK), e.Outcome,
-			e.DurationMs, e.TTFBMs, e.Attempts, e.PromptTokens, e.CompletionTokens, e.TotalTokens,
-			e.Credit, boolToInt(e.HasCredit), e.CacheHitTokens, e.CacheMissTokens, e.ClientIP, e.UserAgent,
-		); err != nil {
+		if _, err := stmt.Exec(requestValues(e)...); err != nil {
 			return n, err
 		}
 		n++

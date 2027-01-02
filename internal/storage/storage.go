@@ -27,7 +27,9 @@ import (
 )
 
 // SchemaVersion 当前数据库结构版本（写入 PRAGMA user_version）。
-const SchemaVersion = 2
+const SchemaVersion = 3
+
+const MaxHistoryRows = 10000
 
 // DB 包装 *sql.DB，附加底层文件路径信息供统计与备份展示。
 type DB struct {
@@ -230,6 +232,19 @@ func (d *DB) migrate(ctx context.Context) error {
 	for _, stmt := range stmts {
 		if _, err := tx.ExecContext(ctx, stmt); err != nil {
 			return fmt.Errorf("storage: migrate stmt: %w\n%s", err, stmt)
+		}
+	}
+	// Add columns independently, including on partially upgraded copies. Older
+	// requests have no known reason; keep the empty value rather than guessing.
+	for _, col := range []string{"failure_kind", "failure_reason"} {
+		var exists bool
+		if err := tx.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM pragma_table_info('request_logs') WHERE name=?)`, col).Scan(&exists); err != nil {
+			return err
+		}
+		if !exists {
+			if _, err := tx.ExecContext(ctx, `ALTER TABLE request_logs ADD COLUMN `+col+` TEXT NOT NULL DEFAULT ''`); err != nil {
+				return fmt.Errorf("storage: add %s: %w", col, err)
+			}
 		}
 	}
 	if _, err := tx.ExecContext(ctx, fmt.Sprintf("PRAGMA user_version = %d", SchemaVersion)); err != nil {

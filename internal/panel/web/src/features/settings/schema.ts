@@ -21,6 +21,12 @@ export const groups:{title:string;fields:Spec[]}[]=[
     {path:'api_key',label:'更换 API 密钥',kind:'secret',hint:'保存后面板同步使用新密钥。留空保留原值。'},
     {path:'panel.package_detail_limit',label:'每个账号默认显示的积分包数',kind:'integer'},
   ]},
+  {title:'对话入口保护',fields:[
+    {path:'inbound_chat_limit.per_min',label:'每分钟请求数',kind:'integer',min:0,hint:'三种对话协议共用，0 关闭速率限制'},
+    {path:'inbound_chat_limit.burst',label:'允许突发请求数',kind:'integer',min:0,hint:'0 使用每分钟请求数'},
+    {path:'inbound_chat_limit.max_concurrent',label:'网关在途对话上限',kind:'integer',min:0,hint:'流式请求占用到结束或断开，0 不限'},
+    {path:'server.max_payload_bytes',label:'对话请求体上限（字节）',kind:'integer',min:0,hint:'0 使用默认 64 MiB（67108864 字节）'},
+  ]},
   {title:'日志与隐私',fields:[
     {path:'logging.request_client_info',label:'记录调用来源（IP 和 User-Agent）',kind:'switch'},
     {path:'upstream.passthrough_ip',label:'向上游转发客户端 IP',kind:'switch',restart:true},

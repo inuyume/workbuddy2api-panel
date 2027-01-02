@@ -78,6 +78,8 @@ export interface RequestEvent extends CacheStats {
   model?: string
   status: number
   outcome: string
+  failure_kind?: string
+  failure_reason?: string
   duration_ms: number
   ttfb_ms?: number
   attempts?: number

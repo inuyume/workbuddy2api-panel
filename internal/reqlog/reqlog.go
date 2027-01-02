@@ -82,6 +82,8 @@ type Event struct {
 	Status           int       `json:"status"`
 	OK               bool      `json:"ok"`
 	Outcome          string    `json:"outcome"`
+	FailureKind      string    `json:"failure_kind,omitempty"`
+	FailureReason    string    `json:"failure_reason,omitempty"`
 	DurationMs       int64     `json:"duration_ms"`
 	TTFBMs           int64     `json:"ttfb_ms,omitempty"`
 	Attempts         int       `json:"attempts,omitempty"`
@@ -102,6 +104,7 @@ type Event struct {
 // 便于面板用一段 IP 前缀或 UA 片段捞请求；From/To 是闭区间（零值 = 该侧不设界），
 // 供「今天 / 近 7 天 / 自定义区间」这类时间查询使用。
 type Filter struct {
+	Query     string
 	Outcome   string
 	Account   string
 	Model     string
@@ -193,6 +196,7 @@ func (r *Recorder) Record(e Event) {
 			e.Outcome = OutcomeHTTPError
 		}
 	}
+	e = e.Sanitized()
 	r.mu.Lock()
 	if r.inFlight > 0 {
 		r.inFlight--
@@ -596,7 +600,11 @@ func readFile(path string, filter Filter) ([]Event, error) {
 	var out []Event
 	for scanner.Scan() {
 		var e Event
-		if json.Unmarshal(scanner.Bytes(), &e) != nil || !filter.match(e) {
+		if json.Unmarshal(scanner.Bytes(), &e) != nil {
+			continue
+		}
+		e = e.Sanitized()
+		if !filter.match(e) {
 			continue
 		}
 		out = append(out, e)
@@ -605,6 +613,11 @@ func readFile(path string, filter Filter) ([]Event, error) {
 }
 
 func (f Filter) match(e Event) bool {
+	for _, term := range strings.Fields(f.Query) {
+		if !containsFold(strings.Join([]string{e.Account, e.Model, e.ClientIP, e.UserAgent, e.RequestID, e.Path, e.FailureKind, e.FailureReason}, " "), term) {
+			return false
+		}
+	}
 	if f.Outcome != "" && e.Outcome != f.Outcome {
 		return false
 	}

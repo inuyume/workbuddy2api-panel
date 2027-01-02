@@ -8,8 +8,8 @@ import (
 	"time"
 )
 
-// VideoTask.Model includes the account realm. The result can contain signed
-// download URLs, so only return it to authenticated task queries.
+// VideoTask.Model includes the account realm. New terminal receipts omit
+// temporary URLs; a read-only owner poll can supply them without a new charge.
 type VideoTask struct {
 	ID, UID, Model, Status string
 	Result                 json.RawMessage

@@ -90,10 +90,11 @@ type PromptSnapshot struct {
 // Panel 管理面板 handler。挂载方式：外层 mux Handle("/panel/", panel)，
 // 本 mux 的 pattern 均带 /panel 前缀（外层不做前缀剥离）。
 type Panel struct {
-	cfg     Config
-	mux     *http.ServeMux
-	started time.Time
-	logs    *Ring
+	exportMu sync.Mutex
+	cfg      Config
+	mux      *http.ServeMux
+	started  time.Time
+	logs     *Ring
 
 	// logins 进行中的 OAuth 设备授权会话（state → 会话信息）。
 	// poll 成功或超时（loginTTL）后剔除；面板常驻进程，容量天然有界。
@@ -175,6 +176,8 @@ func (p *Panel) routes() {
 	p.mux.HandleFunc("GET /panel/api/logs", p.withAuth(p.logsHandler))
 	p.mux.HandleFunc("GET /panel/api/request_metrics", p.withAuth(p.requestMetrics))
 	p.mux.HandleFunc("GET /panel/api/request_logs", p.withAuth(p.requestLogs))
+	p.mux.HandleFunc("GET /panel/api/task_runs", p.withAuth(p.taskRuns))
+	p.mux.HandleFunc("GET /panel/api/history/export", p.withAuth(p.exportHistory))
 	p.mux.HandleFunc("GET /panel/api/credit_history", p.withAuth(p.creditHistory))
 	p.mux.HandleFunc("GET /panel/api/models", p.withAuth(p.models))
 	p.mux.HandleFunc("POST /panel/api/login/start", p.withAuth(p.loginStart))
@@ -333,7 +336,7 @@ func (p *Panel) requestMetrics(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, p.cfg.RequestLog.Snapshot())
 }
 
-// requestLogs 从 JSONL 归档读取最近请求；limit 默认 200、最大 1000。
+// requestLogs 从归档读取最近请求；limit 默认 200、最大 1000。
 // 支持按 outcome/account/model/client_ip/user_agent 过滤（字符串字段为包含匹配）
 // 与 from/to 时间区间（闭区间，unix 秒或 RFC3339）——面板「运行日志」的筛选框、
 // 来源查询与「今天 / 自定义区间」都走这里。
@@ -342,27 +345,14 @@ func (p *Panel) requestLogs(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusNotImplemented, "request logger not available")
 		return
 	}
-	limit := 200
-	if v := r.URL.Query().Get("limit"); v != "" {
-		if n, err := strconv.Atoi(v); err == nil && n > 0 {
-			limit = n
-		}
+	f, ok := historyFilters(w, r)
+	if !ok {
+		return
 	}
-	if limit > 1000 {
-		limit = 1000
-	}
-	q := r.URL.Query()
-	rows, err := p.cfg.RequestLog.ReadArchive(limit, reqlog.Filter{
-		Outcome:   q.Get("outcome"),
-		Account:   q.Get("account"),
-		Model:     q.Get("model"),
-		ClientIP:  q.Get("client_ip"),
-		UserAgent: q.Get("user_agent"),
-		From:      parseTimeParam(q.Get("from")),
-		To:        parseTimeParam(q.Get("to")),
-	})
+	limit := f.limit
+	rows, err := p.cfg.RequestLog.ReadArchive(limit, f.requests)
 	if err != nil {
-		writeErr(w, http.StatusInternalServerError, err.Error())
+		writeErr(w, http.StatusInternalServerError, "读取请求记录失败")
 		return
 	}
 	// 空结果回 []（而不是 JSON null）：前端把 null 与"归档关闭"混在一起会走错分支，

@@ -7,14 +7,15 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"net/url"
 	"sort"
 	"strconv"
 	"strings"
 	"time"
 
 	"github.com/linguo2625469/workbuddy2api-panel/internal/auth"
-	"github.com/linguo2625469/workbuddy2api-panel/internal/logfmt"
 	"github.com/linguo2625469/workbuddy2api-panel/internal/pool"
+	"github.com/linguo2625469/workbuddy2api-panel/internal/reqlog"
 	"github.com/linguo2625469/workbuddy2api-panel/internal/storage"
 	"github.com/linguo2625469/workbuddy2api-panel/internal/upstream"
 	"github.com/linguo2625469/workbuddy2api-panel/internal/usage"
@@ -65,10 +66,18 @@ func (h *Handler) toolRequest(w http.ResponseWriter, r *http.Request) {
 
 // REST, MCP and model-selected tools use the same entry point. Never retry a
 // submitted generation on a transport error: the first job may already be paid.
-func (h *Handler) invokeTool(r *http.Request, name string, args object) (object, *toolError) {
+func (h *Handler) invokeTool(r *http.Request, name string, args object) (output object, problem *toolError) {
 	ctx := r.Context()
 	if tr := requestTraceFrom(r); tr != nil {
 		tr.model = name
+		defer func() {
+			if problem != nil && tr.failure == "" {
+				tr.failure = problem.code
+			}
+			if (name == "get_video_task" || name == "generate_video") && output["status"] == "failed" {
+				tr.failure = "generation_failed"
+			}
+		}()
 	}
 	switch name {
 	case "list_generation_models":
@@ -80,7 +89,10 @@ func (h *Handler) invokeTool(r *http.Request, name string, args object) (object,
 		}
 		out, fail := h.runSearch(ctx, query, number(args["max_results"]), searchMetaFromRequest(r))
 		if fail != nil {
-			return nil, &toolError{fail.status, "search_failed", fail.msg}
+			if fail.code == "" {
+				fail.code = "search_failed"
+			}
+			return nil, &toolError{fail.status, fail.code, fail.msg}
 		}
 		return object{"query": query, "results": out.Results, "total_results": out.TotalResults, "provider": out.Provider, "response_time_ms": out.ResponseTimeMs}, nil
 	case "web_fetch":
@@ -221,18 +233,20 @@ func (h *Handler) generationModels(ctx context.Context) (object, *toolError) {
 		if a == nil {
 			continue
 		}
-		var err error
 		var models map[string]upstream.ModelInfo
-		if a.NeedsRefresh(h.cfg.RefreshSkew) {
-			err = h.cfg.Upstream.RefreshToken(a)
-		}
-		if err == nil {
+		err, stop := h.callAccount(ctx, a, "", true, func() error {
+			var err error
 			models, err = h.cfg.Upstream.GenerationModels(ctx, a)
-		}
+			return err
+		})
 		h.cfg.Pool.Release(a.UID)
+		if stop != nil {
+			return nil, stop
+		}
 		if err != nil {
-			if upstream.Revoked(err) {
-				h.cfg.Pool.DisableRevoked(a)
+			var ue *upstream.Error
+			if errors.As(err, &ue) {
+				h.applyErrorPolicy(a.UID, ue.Kind, ue.Msg, "", ue)
 			}
 			return nil, &toolError{502, "catalog_unavailable", "cannot load " + realm + " generation catalog"}
 		}
@@ -336,6 +350,10 @@ func (h *Handler) mediaRPC(r *http.Request, op string, body object, realm, model
 		if a == nil || !ok || st.Realm != realm || a.CredentialRealm() != realm || st.Disabled || (realm == "global" && !h.globalEnabled()) {
 			return nil, &toolError{409, "owner_unavailable", "video account is unavailable"}
 		}
+		if d := h.cfg.Pool.RetryAfter(uid); d > 0 {
+			setRetryAfter(r.Context(), d)
+			return nil, &toolError{429, "soft_rate", "upstream rate limit exceeded; retry later"}
+		}
 	} else {
 		// Generations incur per-job costs even when no token rate is advertised.
 		excluded := map[string]bool{}
@@ -358,35 +376,30 @@ func (h *Handler) mediaRPC(r *http.Request, op string, body object, realm, model
 		return nil, &toolError{503, "no_healthy_account", "no available account"}
 	}
 	defer h.cfg.Pool.Release(a.UID)
-	if tr := requestTraceFrom(r); tr != nil {
-		tr.account = logfmt.Label(a.UID, a.NicknameValue())
-		if model != "" {
-			tr.model = realm + ":" + model
-		}
-	}
-	if a.NeedsRefresh(h.cfg.RefreshSkew) {
-		if err := h.cfg.Upstream.RefreshToken(a); err != nil {
-			if upstream.Revoked(err) {
-				h.cfg.Pool.DisableRevoked(a)
-			}
-			return nil, &toolError{503, "refresh_failed", "account refresh failed"}
-		}
+	if tr := requestTraceFrom(r); tr != nil && model != "" {
+		tr.model = realm + ":" + model
 	}
 	started := time.Now()
-	result, err := h.cfg.Upstream.Tool(r.Context(), a, op, body, searchMetaFromRequest(r))
+	meta := searchMetaFromRequest(r)
+	var result object
+	readOnly := op == "web_fetch" || op == "get_video_task"
+	err, stop := h.callAccount(r.Context(), a, model, readOnly, func() error {
+		var err error
+		result, err = h.cfg.Upstream.Tool(r.Context(), a, op, body, meta)
+		return err
+	})
+	if stop != nil {
+		return nil, stop
+	}
 	if err != nil {
 		var ue *upstream.Error
 		if errors.As(err, &ue) {
-			if ue.Kind == upstream.ErrSessionRevoked {
-				h.cfg.Pool.DisableRevoked(a)
-				return nil, &toolError{503, "session_revoked", "upstream session revoked; please sign in again"}
-			} else if ue.Kind != upstream.ErrClient && ue.Kind != upstream.ErrNotFound {
+			if ue.Kind != upstream.ErrClient && ue.Kind != upstream.ErrNotFound {
 				h.applyErrorPolicy(a.UID, ue.Kind, ue.Msg, model, ue)
 			}
 			status := ue.Status
-			// Only a failed gateway-key check should ask the client to sign in.
-			if status == 401 {
-				status = 502
+			if ue.Kind == upstream.ErrSoftRate {
+				status = 429
 			}
 			return nil, &toolError{status, ue.Kind.String(), ue.Msg}
 		}
@@ -461,6 +474,13 @@ func (h *Handler) waitVideo(r *http.Request, result object, wait time.Duration) 
 		}
 		next, err := h.queryVideo(r.WithContext(ctx), str(result["id"]))
 		if err != nil {
+			// Keep the paid job ID even when an owner poll receives a terminal
+			// rejection. Never turn this into a second submission.
+			if err.code == "session_revoked" || err.code == "account_restricted" || err.code == "session_dead" || err.code == "access_expired" || err.code == "upstream_auth" || err.status == 429 {
+				result["error"] = object{"code": err.code, "message": err.message}
+			} else if tr := requestTraceFrom(r); tr != nil {
+				tr.failure = ""
+			}
 			return result
 		}
 		result = next
@@ -487,10 +507,25 @@ func (h *Handler) queryVideo(r *http.Request, id string) (object, *toolError) {
 		if json.Unmarshal(task.Result, &result) != nil {
 			return nil, &toolError{500, "storage_error", "invalid video task"}
 		}
-		return result, nil
+		if task.Status == "failed" || durableVideoURLs(items(result["data"])) {
+			return result, nil
+		}
+		// Signed URLs are only sent to the caller of the live operation. Ask
+		// the same owner for a fresh URL; terminal receipts cannot charge again.
 	}
 	realm, model := resolveModel(task.Model)
 	return h.mediaRPC(r, "get_video_task", object{"task_id": id}, realm, model, task.UID)
+}
+
+func durableVideoURLs(data []any) bool {
+	for _, part := range data {
+		raw := str(obj(part)["url"])
+		u, err := url.Parse(raw)
+		if err != nil || !publicURL(raw) || u.RawQuery != "" || u.Fragment != "" || u.RawPath != "" || strings.ContainsAny(u.Path, "=;") {
+			return false
+		}
+	}
+	return len(data) > 0
 }
 
 func (h *Handler) trackVideo(ctx context.Context, uid, model, existing string, result object) (object, error) {
@@ -504,14 +539,18 @@ func (h *Handler) trackVideo(ctx context.Context, uid, model, existing string, r
 		}
 		id = existing
 	}
-	if id == "" {
+	if id == "" || reqlog.SafeID(id) == "" || reqlog.SafeID(model) == "" {
 		return nil, errors.New("upstream did not return a video ID")
 	}
 	out := object{"id": id, "task_id": id, "model": model, "object": "video", "progress": 0}
 	for _, key := range []string{"created_at", "completed_at", "size", "progress"} {
 		switch result[key].(type) {
-		case string, float64:
+		case float64:
 			out[key] = result[key]
+		case string:
+			if v := reqlog.SafeID(str(result[key])); v != "" {
+				out[key] = v
+			}
 		}
 	}
 	u := object{}
@@ -526,7 +565,7 @@ func (h *Handler) trackVideo(ctx context.Context, uid, model, existing string, r
 	if seconds, err := strconv.Atoi(fmt.Sprint(result["seconds"])); err == nil && seconds > 0 {
 		out["seconds"] = strconv.Itoa(seconds)
 	}
-	var urls []object
+	var urls []any
 	for _, v := range items(result["data"]) {
 		if u := str(obj(v)["url"]); u != "" {
 			urls = append(urls, object{"url": u})
@@ -559,7 +598,10 @@ func (h *Handler) trackVideo(ctx context.Context, uid, model, existing string, r
 		if len(urls) == 0 {
 			return nil, errors.New("completed task has no download URL")
 		}
-		out["data"], out["progress"] = urls, 100
+		out["progress"] = 100
+		if durableVideoURLs(urls) {
+			out["data"] = urls
+		}
 	} else if status == "failed" {
 		// Free-form upstream errors may contain the submitted prompt or image.
 		out["error"] = object{"code": "generation_failed", "message": "video generation failed"}
@@ -583,6 +625,9 @@ func (h *Handler) trackVideo(ctx context.Context, uid, model, existing string, r
 			if json.Unmarshal(raw, &out) != nil {
 				return nil, errors.New("cannot reload video result")
 			}
+			if out["status"] == "completed" && status == "completed" {
+				out["data"] = urls
+			}
 			if !won {
 				return out, errAlreadyRecorded
 			}
@@ -590,6 +635,9 @@ func (h *Handler) trackVideo(ctx context.Context, uid, model, existing string, r
 	}
 	if err != nil {
 		return nil, fmt.Errorf("cannot persist task %s; do not resubmit automatically", id)
+	}
+	if status == "completed" {
+		out["data"] = urls
 	}
 	return out, nil
 }

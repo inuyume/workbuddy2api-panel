@@ -192,6 +192,7 @@ func TestHostedToolsAndAccounting(t *testing.T) {
 	for _, name := range []string{"web_search", "image_generation"} {
 		t.Run(name, func(t *testing.T) {
 			cfg := compatPoolConfig()
+			cfg.Live = livecfg.New(livecfg.Snapshot{InboundChatLimit: livecfg.ChatLimit{PerMin: 1, MaxConcurrent: 1}})
 			cfg.Upstream = newSearchUpstream(t, func(w http.ResponseWriter, r *http.Request) {
 				b, _ := readObject(r.Body)
 				switch r.URL.Path {

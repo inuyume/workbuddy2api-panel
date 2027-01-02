@@ -35,7 +35,7 @@ export function DataTable<T>({id,label,rows,columns,initialSort='',empty='暂无
   })
   const page=(n:number)=>update({page:{...filters.page,[id]:n}})
   if(!rows.length) return <NoData title={empty}/>
-  const compact=id==='usage'||id==='credits'
+  const compact=id==='usage'||id==='credits'||id==='requests'||id==='task-runs'
   const sortable=columns.filter(c=>c.value)
   return <div className="data-grid" data-compact={compact||undefined}>
     {compact && <div className="toolbar sm:hidden">

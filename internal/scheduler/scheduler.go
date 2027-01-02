@@ -483,6 +483,21 @@ func sleepCtx(ctx context.Context, d time.Duration) bool {
 	}
 }
 
+// taskFailure 只传递已知类别，避免把上游响应写入任务历史。
+func taskFailure(err error) string {
+	var ue *upstream.Error
+	if errors.As(err, &ue) {
+		if ue.Restricted {
+			return "account_restricted"
+		}
+		if ue.Status == 401 && ue.Kind == upstream.ErrClient {
+			return "upstream_auth"
+		}
+		return ue.Kind.String()
+	}
+	return "gateway_error"
+}
+
 // RunCheckinNow 立即对所有账号执行签到 + 余额刷新 + 解冻。
 // 冷却中的账号也参与（签到就是为了解冻它们）；禁用账号默认跳过——
 // 若 schedule.include_disabled_in_tasks 打开则一并执行（禁用只关选号，不停保号）。
@@ -526,8 +541,8 @@ func (s *Scheduler) RunCheckinNow() {
 					s.observeRun("checkin", st.UID, st.Nickname, "skipped", "already checked in today")
 					log.Printf("checkin %s: 今天已签到（幂等）", logfmt.Label(st.UID, st.Nickname))
 				} else {
-					s.observeRun("checkin", st.UID, st.Nickname, "failed", err.Error())
-					log.Printf("checkin %s: %v", logfmt.Label(st.UID, st.Nickname), err)
+					s.observeRun("checkin", st.UID, st.Nickname, "failed", taskFailure(err))
+					log.Printf("checkin %s: %s", logfmt.Label(st.UID, st.Nickname), taskFailure(err))
 				}
 			} else {
 				s.cfg.Pool.NoteCheckinDone(st.UID)
@@ -612,8 +627,8 @@ func (s *Scheduler) runActivity(ctx context.Context) {
 			if upstream.Revoked(err) {
 				s.cfg.Pool.DisableRevoked(a)
 			}
-			s.observeRun("activity", a.UID, a.Nickname, "failed", err.Error())
-			log.Printf("activity %s: %v", logfmt.Label(a.UID, a.Nickname), err)
+			s.observeRun("activity", a.UID, a.NicknameValue(), "failed", taskFailure(err))
+			log.Printf("activity %s: %s", logfmt.Label(a.UID, a.NicknameValue()), taskFailure(err))
 			continue
 		}
 		s.observeRun("activity", a.UID, a.Nickname, "success", "activity reported")
